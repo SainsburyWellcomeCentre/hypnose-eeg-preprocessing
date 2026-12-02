@@ -291,6 +291,8 @@ class EdfSessionConcatenator:
         for session_dir, files in sorted(sessions.items(), key=lambda item: str(item[0])):
             try:
                 results.append(self.concatenate_session(session_dir, files))
+            except MemoryError:
+                raise  # the batch skips the whole session (pipeline/run.py)
             except Exception as exc:
                 results.append(self._failed_result(session_dir, files, exc))
 

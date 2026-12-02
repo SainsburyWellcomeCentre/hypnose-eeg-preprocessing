@@ -157,6 +157,8 @@ class EdfDownsampler:
         for edf_path in self.find_edf_files():
             try:
                 results.append(self.downsample_file(edf_path))
+            except MemoryError:
+                raise  # the batch skips the whole session (pipeline/run.py)
             except Exception as exc:
                 results.append(self._failed_result(edf_path, exc))
         return results

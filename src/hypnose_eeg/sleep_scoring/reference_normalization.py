@@ -306,6 +306,8 @@ def find_reference_baseline(
                     max_single_gap_s=max_single_gap_s,
                     min_segment_length_s=min_segment_length_s,
                 )
+            except MemoryError:
+                raise  # the batch skips the whole session (pipeline/run.py)
             except Exception as exc:  # a broken candidate must not stop the batch
                 warnings.warn(
                     f"Could not compute normalization statistics for {edf_path.name}: {exc}",

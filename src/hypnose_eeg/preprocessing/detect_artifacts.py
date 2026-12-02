@@ -183,6 +183,8 @@ class ArtifactDetector:
         for fif_path, sleep_parquet_path in pairs:
             try:
                 results.append(self.process(fif_path, sleep_parquet_path, output_dir))
+            except MemoryError:
+                raise  # the batch skips the whole session (pipeline/run.py)
             except Exception as exc:
                 if not continue_on_error:
                     raise

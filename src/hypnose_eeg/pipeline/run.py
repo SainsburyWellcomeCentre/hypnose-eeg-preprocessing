@@ -80,6 +80,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import re
 import sys
 import time
@@ -121,6 +122,12 @@ from hypnose_eeg.io.repository_paths import (
     get_derivatives_root,
     get_rawdata_root,
     resolve_data_roots,
+)
+from hypnose_eeg.utils.memory_limit import (
+    GIB,
+    apply_slurm_memory_limit,
+    is_out_of_memory,
+    slurm_memory_bytes,
 )
 from hypnose_eeg.utils.recording_selection import find_sessions
 
@@ -527,6 +534,9 @@ def run_batch(
     batch_clock = time.monotonic()
     outcomes: list[SessionOutcome] = []
     print(f"Batch: {total} session(s) across {len(resolved_subjects)} subject(s)")
+    # Under SLURM, a session that would exceed the job's memory then fails with
+    # MemoryError (reported as out_of_memory) instead of the task being killed.
+    apply_slurm_memory_limit()
 
     position = 0
     interrupted = False
@@ -876,14 +886,32 @@ def _run_one_session(
             outcome.returncode = exc.returncode
         else:
             outcome.failed_step = type(exc).__name__
-        print(f"FAILED: {outcome.label}: {exc}", file=sys.stderr)
+        if is_out_of_memory(exc):
+            outcome.status = "out_of_memory"
+            outcome.error = _out_of_memory_message(outcome.failed_step)
+            print(
+                f"SKIPPED (out of memory): {outcome.label}: {outcome.error}; "
+                "moving on to the next session.",
+                file=sys.stderr,
+            )
+        else:
+            print(f"FAILED: {outcome.label}: {exc}", file=sys.stderr)
         _erase_failed_session(batch, outcome, subject=subject)
     else:
         verdict = _read_qc_verdict(batch.derivatives_root, outcome, qc_lookup)
         if verdict is not None:
             outcome.qc_status, outcome.qc_failed_sections = verdict
+    # A MemoryError's traceback held the session's arrays until the handler
+    # above let go of it; collect them before the next session allocates.
+    gc.collect()
     outcome.duration_seconds = time.monotonic() - clock
     return outcome
+
+
+def _out_of_memory_message(step: str) -> str:
+    job_bytes = slurm_memory_bytes()
+    budget = f"this job's {job_bytes / GIB:.0f} GiB" if job_bytes else "the available memory"
+    return f"{step} needed more than {budget}; rerun this session with more --mem"
 
 
 def _is_qc_verdict(exc: Exception) -> bool:

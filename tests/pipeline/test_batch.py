@@ -743,6 +743,38 @@ class BatchRunTests(unittest.TestCase):
         self.assertEqual(failed["returncode"], "4")
         self.assertIn("ses-002", failed["erased"])
 
+    def test_a_session_out_of_memory_is_skipped_noted_and_the_batch_continues(
+        self, mock_preprocessing, mock_scoring, mock_qc
+    ):
+        out_of_memory = StepFailed(
+            "preprocessing:downsample",
+            "hypnose_eeg.preprocessing.downsample_recordings",
+            1,
+            error=MemoryError("Unable to allocate 48.0 GiB"),
+        )
+        def preprocess(**kwargs):
+            if kwargs.get("session") == "2":
+                raise out_of_memory
+
+        mock_preprocessing.run_steps.side_effect = preprocess
+
+        stderr = io.StringIO()
+        with patch.dict("os.environ", {"SLURM_MEM_PER_NODE": "65536"}), \
+                patch("hypnose_eeg.pipeline.run.apply_slurm_memory_limit"), \
+                redirect_stderr(stderr):
+            result = self.run_batch()
+
+        self.assertEqual(result, 1)
+        self.assertEqual(mock_qc.run_steps.call_count, 2)
+        self.erase.assert_called_once()
+        self.assertEqual(self.erase.call_args.kwargs["session"], 2)
+
+        rows = self.report_rows()
+        self.assertEqual([row["status"] for row in rows], ["ok", "out_of_memory", "ok"])
+        self.assertEqual(rows[1]["failed_step"], "preprocessing:downsample")
+        self.assertIn("needed more than this job's 64 GiB", rows[1]["error"])
+        self.assertIn("SKIPPED (out of memory): sub-066/ses-002", stderr.getvalue())
+
     def test_an_unexpected_error_is_handled_like_a_failed_step(
         self, mock_preprocessing, mock_scoring, mock_qc
     ):
