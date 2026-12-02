@@ -8,6 +8,13 @@ writes the MNE FIF recording under that session's `downsample` derivative folder
 processing status and signal metadata in a CSV manifest. Reducing the sample rate
 lowers storage and computation while retaining frequencies below the new Nyquist
 limit.
+
+While the full-rate signal is in memory it also records what later steps would
+otherwise read the whole EDF again for -- the clipping check's edge fractions,
+and the integrity check's duration, annotations and constant/non-finite runs --
+as `<edf stem>_source-summary.npz` beside the FIF
+(`hypnose_eeg.io.source_summary`). `--no-source-summary`, or
+`preprocessing.downsample.source_summary: false`, turns that off.
 """
 
 from __future__ import annotations
@@ -24,15 +31,57 @@ from hypnose_eeg.io.repository_paths import get_derivatives_root, get_rawdata_ro
 from hypnose_eeg.io.mne_io import default_channel_labels, import_mne, set_configured_channel_types
 from hypnose_eeg.io.output_layout import output_dir_name
 from hypnose_eeg.io.output_paths import save_csv_rows
+from hypnose_eeg.io.source_summary import (
+    SourceSummary,
+    edf_identity,
+    make_source_summary,
+    source_summary_path,
+)
+from hypnose_eeg.preprocessing.detect_artifacts import source_edge_fractions
+from hypnose_eeg.qc.recording_integrity import signal_gap_samples
+from hypnose_eeg.qc.thresholds import QCThresholds, default_qc_thresholds
 from hypnose_eeg.utils.config import (
+    DEFAULT_ARTIFACT_DETECTION_CONFIG_PATH,
     DEFAULT_PREPROCESSING_CONFIG_PATH,
     coalesce,
     load_config,
     nested_get,
 )
+from hypnose_eeg.utils.epochs import choose_chunk_epochs
 from hypnose_eeg.utils.recording_selection import find_session_dirs, group_and_prefer_concatenated_recordings
 
 
+@dataclass(frozen=True)
+class SourceSummarySettings:
+    """The later steps' settings a source summary is computed for."""
+
+    epoch_seconds: float
+    chunk_memory_mb: float
+    chunk_working_array_factor: int
+    max_chunk_epochs: int
+    min_gap_s: float
+    gap_scan_chunk_seconds: float
+
+    @classmethod
+    def from_configs(
+        cls,
+        artifact_config: str | Path = DEFAULT_ARTIFACT_DETECTION_CONFIG_PATH,
+        qc_thresholds: QCThresholds | None = None,
+    ) -> "SourceSummarySettings":
+        """Epoching from the artifact config, gap settings from the QC config."""
+        config = load_config(artifact_config)
+        detection = ("artifact_detection",)
+        thresholds = qc_thresholds or default_qc_thresholds()
+        return cls(
+            epoch_seconds=float(nested_get(config, (*detection, "epoch_seconds"))),
+            chunk_memory_mb=float(nested_get(config, (*detection, "chunking", "target_memory_mb"))),
+            chunk_working_array_factor=int(
+                nested_get(config, (*detection, "chunking", "working_array_factor"))
+            ),
+            max_chunk_epochs=int(nested_get(config, (*detection, "chunking", "max_chunk_epochs"))),
+            min_gap_s=thresholds.min_gap_s,
+            gap_scan_chunk_seconds=thresholds.gap_scan_chunk_seconds,
+        )
 
 
 @dataclass(frozen=True)
@@ -45,6 +94,7 @@ class DownsampleResult:
     n_channels: int | None = None
     n_samples: int | None = None
     duration_seconds: float | None = None
+    source_summary_path: str | None = None
     error: str | None = None
 
 
@@ -58,12 +108,14 @@ class EdfDownsampler:
         target_sample_rate_hz: float,
         edf_pattern: str = "**/*.edf",
         overwrite: bool = False,
+        source_summary: SourceSummarySettings | None = None,
     ) -> None:
         self.source_dir = Path(source_dir)
         self.sink_dir = Path(sink_dir)
         self.target_sample_rate_hz = float(target_sample_rate_hz)
         self.edf_pattern = edf_pattern
         self.overwrite = overwrite
+        self.source_summary = source_summary
 
     def find_edf_files(self) -> list[Path]:
         if not self.source_dir.exists():
@@ -128,15 +180,23 @@ class EdfDownsampler:
                 target_sample_rate_hz=self.target_sample_rate_hz,
             )
 
+        identity = edf_identity(edf_path)
         raw = mne.io.read_raw_edf(edf_path, preload=True, infer_types=True, verbose=True)
         set_configured_channel_types(raw, default_channel_labels())
         original_sample_rate_hz = float(raw.info["sfreq"])
+        summary = (
+            self._summarise_source(raw, edf_path, output_path, identity)
+            if self.source_summary is not None
+            else None
+        )
 
         if original_sample_rate_hz != self.target_sample_rate_hz:
             raw.resample(self.target_sample_rate_hz)
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         raw.save(output_path, overwrite=self.overwrite)
+        if summary is not None:
+            print(f"Saved source summary: {summary.write()}")
 
         result = DownsampleResult(
             source_path=str(relative_source_path),
@@ -147,10 +207,61 @@ class EdfDownsampler:
             n_channels=len(raw.ch_names),
             n_samples=raw.n_times,
             duration_seconds=raw.n_times / float(raw.info["sfreq"]),
+            source_summary_path=str(summary.path) if summary is not None else None,
         )
         del raw
         gc.collect()
         return result
+
+    def _summarise_source(
+        self, raw: Any, edf_path: Path, output_path: Path, identity: tuple[str, int, int]
+    ) -> SourceSummary | None:
+        """What the later steps need from the full-rate EDF `raw` (preloaded),
+        computed with their own functions so the values are the same; None,
+        with a warning, if that fails -- they then read the EDF themselves."""
+        settings = self.source_summary
+        assert settings is not None
+        try:
+            mne = import_mne()
+            sfreq = float(raw.info["sfreq"])
+            eeg_channels = [
+                raw.ch_names[index] for index in mne.pick_types(raw.info, eeg=True, exclude=[])
+            ]
+            chunk_epochs = choose_chunk_epochs(
+                sfreq, settings.epoch_seconds, max(1, len(eeg_channels)),
+                settings.chunk_memory_mb, settings.chunk_working_array_factor,
+                settings.max_chunk_epochs,
+            )
+            return make_source_summary(
+                source_summary_path(output_path, edf_path),
+                identity,
+                sfreq=sfreq,
+                n_times=raw.n_times,
+                meas_date=raw.info["meas_date"],
+                annotations=(
+                    (annotation["onset"], annotation["duration"], annotation["description"])
+                    for annotation in raw.annotations
+                ),
+                edge_epoch_seconds=settings.epoch_seconds,
+                edge_channels=eeg_channels,
+                edge_fraction=source_edge_fractions(
+                    raw, eeg_channels, settings.epoch_seconds, chunk_epochs
+                ),
+                gap_min_s=settings.min_gap_s,
+                gap_samples=signal_gap_samples(
+                    raw,
+                    min_gap_s=settings.min_gap_s,
+                    chunk_duration_s=settings.gap_scan_chunk_seconds,
+                ),
+            )
+        except MemoryError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the summary only saves later reads
+            print(
+                f"WARNING: no source summary for {edf_path.name} "
+                f"({type(exc).__name__}: {exc}); later steps will read the EDF."
+            )
+            return None
 
     def downsample_all(self) -> list[DownsampleResult]:
         results = []
@@ -180,6 +291,7 @@ class EdfDownsampler:
             "n_channels",
             "n_samples",
             "duration_seconds",
+            "source_summary_path",
             "error",
         ]
         return save_csv_rows(rows, fieldnames, manifest_path)
@@ -235,6 +347,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="Target sample frequency in Hz.",
     )
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing FIF outputs.")
+    parser.add_argument(
+        "--no-source-summary",
+        action="store_true",
+        help="Do not record the EDF's clipping fractions and gaps for later steps; "
+        "they then read the full EDF again themselves.",
+    )
     parser.add_argument("--first", action="store_true", help="Downsample only the first matching EDF.")
     parser.add_argument("--dry-run", action="store_true", help="Preview matching EDF files without writing.")
     parser.add_argument(
@@ -297,6 +415,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         target_sample_rate_hz=target_sfreq,
         edf_pattern=edf_pattern,
         overwrite=args.overwrite,
+        source_summary=(
+            SourceSummarySettings.from_configs()
+            if not args.no_source_summary
+            and coalesce(nested_get(config, ("preprocessing", "downsample", "source_summary")), True)
+            else None
+        ),
     )
 
     if args.dry_run:

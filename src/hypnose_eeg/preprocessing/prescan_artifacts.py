@@ -41,7 +41,7 @@ import pandas as pd
 from hypnose_eeg.io.mne_io import import_mne
 from hypnose_eeg.io.output_paths import artifact_output_paths, save_csv
 from hypnose_eeg.io.repository_paths import get_derivatives_root, get_rawdata_root
-from hypnose_eeg.preprocessing.detect_artifacts import extract_features, read_edge_source
+from hypnose_eeg.preprocessing.detect_artifacts import clipping_check_source, extract_features
 from hypnose_eeg.utils.config import (
     DEFAULT_ARTIFACT_DETECTION_CONFIG_PATH,
     load_config,
@@ -285,7 +285,9 @@ def prescan_fif(
 
     print(f"FIF: {fif_path}")
     print(f"Scanning all {n_epochs:,} complete epochs")
-    edge_source = read_edge_source(edf_path)
+    edge_source, edge_fractions, edge_origin = clipping_check_source(
+        raw, fif_path, edf_path, settings.epoch_seconds
+    )
     eeg_features, _, eeg_channels, _, _ = extract_features(
         raw,
         n_epochs,
@@ -299,6 +301,7 @@ def prescan_fif(
         settings.high_frequency_band_hz,
         settings.line_noise_band_hz,
         edge_source=edge_source,
+        edge_fractions=edge_fractions,
     )
     epochs = flag_prescan_epochs(eeg_features, settings)
     periods = artifact_periods(
@@ -334,7 +337,7 @@ def prescan_fif(
             "eeg_channels": list(eeg_channels),
         },
         parameters={
-            "edge_fraction_source": "edf" if edge_source is not None else "fif",
+            "edge_fraction_source": edge_origin,
             "epoch_seconds": settings.epoch_seconds,
             "minimum_broadband_rms_uv": settings.minimum_broadband_rms_uv,
             "broadband_hz": [settings.psd_minimum_frequency_hz, settings.psd_maximum_frequency_hz],

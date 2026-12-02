@@ -27,6 +27,7 @@ from hypnose_eeg.analysis.statistics import robust_upper_z
 from hypnose_eeg.io.input_paths import scoring_path
 from hypnose_eeg.io.mne_io import import_mne
 from hypnose_eeg.io.output_paths import artifact_output_paths, save_csv
+from hypnose_eeg.io.source_summary import load_source_summary
 from hypnose_eeg.io.repository_paths import get_derivatives_root, get_rawdata_root
 from hypnose_eeg.utils.config import (
     DEFAULT_ARTIFACT_DETECTION_CONFIG_PATH,
@@ -212,14 +213,17 @@ def extract_features(
     high_frequency_band_hz: tuple[float, float],
     line_noise_band_hz: tuple[float, float],
     edge_source: Any | None = None,
+    edge_fractions: np.ndarray | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, list[str], list[str], int]:
     """Extract chunked EEG and optional EMG epoch features from an MNE Raw.
 
     `edge_source` is the original-rate recording `raw` was downsampled from
     (`read_edge_source`). When given, `edge_fraction` is computed from its
     samples, epoched on the same time grid; epochs it does not fully cover get
-    NaN. Without it, `edge_fraction` comes from `raw`, where resampling hides
-    clipping.
+    NaN. `edge_fractions` is that computation's result made earlier -- complete
+    source epochs x `raw`'s EEG channels, from `source_edge_fractions` -- and
+    is used as is. Without either, `edge_fraction` comes from `raw`, where
+    resampling hides clipping.
     """
     mne = import_mne()
     eeg_picks = mne.pick_types(raw.info, eeg=True, exclude=[])
@@ -232,14 +236,17 @@ def extract_features(
     sfreq = float(raw.info["sfreq"])
     epoch_samples = int(round(epoch_seconds * sfreq))
     chunk_sfreq = sfreq
-    if edge_source is not None:
+    if edge_fractions is not None:
+        edge_fractions = np.asarray(edge_fractions, dtype=float)
+        if edge_fractions.ndim != 2 or edge_fractions.shape[1] != len(eeg.ch_names):
+            raise ValueError(
+                f"edge_fractions must have one column per EEG channel ({len(eeg.ch_names)})"
+            )
+    elif edge_source is not None:
         missing = sorted(set(eeg.ch_names).difference(edge_source.ch_names))
         if missing:
             raise ValueError(f"Source EDF lacks the FIF's EEG channels: {missing}")
-        edge_sfreq = float(edge_source.info["sfreq"])
-        edge_epoch_samples = int(round(epoch_seconds * edge_sfreq))
-        edge_epoch_count = complete_epoch_count(edge_source.n_times, edge_sfreq, epoch_seconds)
-        chunk_sfreq = max(sfreq, edge_sfreq)
+        chunk_sfreq = max(sfreq, float(edge_source.info["sfreq"]))
     signal_channel_count = len(eeg.ch_names) + (len(emg.ch_names) if emg is not None else 0)
     chunk_epochs = choose_chunk_epochs(
         chunk_sfreq, epoch_seconds, signal_channel_count, chunk_memory_mb,
@@ -254,6 +261,10 @@ def extract_features(
     n_overlap = n_per_seg // 2
     eeg_channel_names = np.array(eeg.ch_names)
     emg_channel_names = np.array(emg.ch_names) if emg is not None else None
+    if edge_fractions is None and edge_source is not None:
+        edge_fractions = source_edge_fractions(
+            edge_source, list(eeg.ch_names), epoch_seconds, chunk_epochs
+        )
     eeg_chunks: list[pd.DataFrame] = []
     emg_chunks: list[pd.DataFrame] = []
 
@@ -273,22 +284,13 @@ def extract_features(
         rms = np.sqrt(np.mean(clean**2, axis=-1))
         max_derivative = np.max(np.abs(np.diff(clean, axis=-1)), axis=-1)
         standard_deviation = np.std(clean, axis=-1)
-        if edge_source is None:
+        if edge_fractions is None:
             edge_fraction = _edge_fraction(clean)
         else:
             edge_fraction = np.full((epoch_count, len(eeg_channel_names)), np.nan)
-            covered = min(last_epoch, edge_epoch_count) - first_epoch
+            covered = min(last_epoch, len(edge_fractions)) - first_epoch
             if covered > 0:
-                edge_samples = edge_source.get_data(
-                    picks=list(eeg_channel_names),
-                    start=first_epoch * edge_epoch_samples,
-                    stop=(first_epoch + covered) * edge_epoch_samples,
-                )
-                edge_fraction[:covered] = _edge_fraction(
-                    epoch_batch(
-                        edge_samples, epoch_count=covered, epoch_samples=edge_epoch_samples
-                    )
-                )
+                edge_fraction[:covered] = edge_fractions[first_epoch : first_epoch + covered]
         psd, frequencies = mne.time_frequency.psd_array_welch(
             clean,
             sfreq=sfreq,
@@ -384,6 +386,58 @@ def _edge_fraction(batch: np.ndarray) -> np.ndarray:
         np.mean(batch == epoch_min, axis=-1),
         np.mean(batch == epoch_max, axis=-1),
     )
+
+
+def source_edge_fractions(
+    source: Any, channels: Sequence[str], epoch_seconds: float, chunk_epochs: int
+) -> np.ndarray:
+    """Edge fraction of every complete epoch of `source`: epochs x `channels`.
+
+    Reads `chunk_epochs` epochs at a time. The clipping check's values;
+    `downsample_recordings.py` runs the same function on the EDF it has in
+    memory and keeps the result in its source summary.
+    """
+    sfreq = float(source.info["sfreq"])
+    epoch_samples = int(round(epoch_seconds * sfreq))
+    epoch_count = complete_epoch_count(source.n_times, sfreq, epoch_seconds)
+    fractions = np.empty((epoch_count, len(channels)))
+    for first in range(0, epoch_count, max(1, int(chunk_epochs))):
+        last = min(first + max(1, int(chunk_epochs)), epoch_count)
+        samples = source.get_data(
+            picks=list(channels), start=first * epoch_samples, stop=last * epoch_samples
+        )
+        fractions[first:last] = _edge_fraction(
+            epoch_batch(samples, epoch_count=last - first, epoch_samples=epoch_samples)
+        )
+    return fractions
+
+
+def clipping_check_source(
+    raw: Any,
+    fif_path: str | Path,
+    edf_path: str | Path | None,
+    epoch_seconds: float,
+) -> tuple[Any | None, np.ndarray | None, str]:
+    """Where the clipping check gets its edge fractions for `raw` (the FIF).
+
+    Returns `(edge_source, edge_fractions, origin)` for `extract_features`:
+    the downsample step's source summary when it matches the EDF and this
+    check (origin `edf_source_summary`, no EDF opened), else the EDF itself
+    (`edf`), else nothing (`fif`, with a warning) when no EDF is known.
+    """
+    if edf_path is not None:
+        summary = load_source_summary(fif_path, edf_path)
+        if summary is not None:
+            eeg_channels = [
+                raw.ch_names[index]
+                for index in import_mne().pick_types(raw.info, eeg=True, exclude=[])
+            ]
+            fractions = summary.edge_fractions_for(eeg_channels, epoch_seconds)
+            if fractions is not None:
+                print(f"Clipping check source: {edf_path} (downsample source summary)")
+                return None, fractions, "edf_source_summary"
+    edge_source = read_edge_source(edf_path)
+    return edge_source, None, "edf" if edge_source is not None else "fif"
 
 
 def read_edge_source(edf_path: str | Path | None) -> Any | None:
@@ -599,7 +653,9 @@ def _detect_fif_artifacts(
         unscored_numeric_state=detector.unscored_numeric_state,
         unscored_text_state=detector.unscored_text_state,
     )
-    edge_source = read_edge_source(edf_path)
+    edge_source, edge_fractions, edge_origin = clipping_check_source(
+        raw, fif_path, edf_path, detector.epoch_seconds
+    )
     eeg_features, emg_features, eeg_channels, emg_channels, chunk_epochs = extract_features(
         raw,
         n_epochs,
@@ -613,6 +669,7 @@ def _detect_fif_artifacts(
         detector.high_frequency_band_hz,
         detector.line_noise_band_hz,
         edge_source=edge_source,
+        edge_fractions=edge_fractions,
     )
     print(f"EEG channels: {eeg_channels}")
     print(f"EMG channels: {emg_channels or 'none (EMG checks disabled)'}")
@@ -655,7 +712,7 @@ def _detect_fif_artifacts(
             "emg_channels": list(emg_channels),
         },
         parameters={
-            "edge_fraction_source": "edf" if edge_source is not None else "fif",
+            "edge_fraction_source": edge_origin,
             "epoch_seconds": detector.epoch_seconds,
             "robust_z_threshold": detector.robust_z_threshold,
             "extreme_z_threshold": detector.extreme_z_threshold,

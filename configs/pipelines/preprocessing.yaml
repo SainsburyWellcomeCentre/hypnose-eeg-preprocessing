@@ -14,6 +14,10 @@ preprocessing:
   downsample:
     target_sfreq: 128
     manifest: null
+    # Record the EDF's clipping fractions, duration, annotations and gaps while it
+    # is in memory, so prescan, artifact detection and QC need not read the whole
+    # EDF again (<edf stem>_source-summary.npz beside the FIF).
+    source_summary: true
   trim_channels:
     # Duplicate channel labels are dropped automatically; --keep-first N on the
     # command line is the manual alternative and is deliberately not configurable.

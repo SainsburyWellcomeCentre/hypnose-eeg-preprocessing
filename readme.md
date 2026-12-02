@@ -627,6 +627,18 @@ python -m hypnose_eeg.preprocessing.downsample_recordings \
   --config configs/pipelines/preprocessing.yaml --subject 66 --session 1
 ```
 
+While the full-rate EDF is in memory, downsampling also writes
+`<edf stem>_source-summary.npz` beside the FIF. It holds what later steps would
+otherwise read the whole EDF again for: the clipping check's edge fraction per
+EEG channel and epoch (prescan and artifact detection), and the EDF's duration,
+annotations and constant/non-finite runs (QC integrity). Those steps use it
+when it still matches the EDF (same name, size and modification time), the
+channel labels, the artifact epoch length, and a QC minimum gap at least as long
+as the one it was made with; otherwise they read the EDF as before. The values
+are the same either way. Turn it off with `--no-source-summary` or
+`preprocessing.downsample.source_summary: false`. Sleep scoring still reads the
+EDF itself, since Somnotate loads and resamples it on its own.
+
 Before scoring, the artifact prescan looks through the downsampled FIF for long
 stretches of unusable signal, which scoring then leaves out. It needs no sleep
 states. An EEG epoch is flagged when it is dead (almost no power in the
@@ -868,7 +880,9 @@ python -m hypnose_eeg.qc.recording_integrity \
 ```
 
 Compare one raw EDF with its derivative FIF, scanning only the EDF for gaps and
-opening the FIF only for duration metadata:
+opening the FIF only for duration metadata. When downsampling left a matching
+source summary beside the FIF, the EDF's duration, annotations and gaps come
+from it and the EDF is not opened:
 
 ```bash
 python -m hypnose_eeg.qc.recording_integrity \

@@ -4,6 +4,12 @@ The checker never preloads a complete recording. It opens the derivative FIF onl
 for its duration metadata, compares that duration directly with the source EDF,
 then scans only the EDF signal in bounded chunks for constant/non-finite runs.
 Gap-like EDF annotations are also included in the gap report.
+
+When `downsample_recordings.py` left a source summary beside the FIF
+(`hypnose_eeg.io.source_summary`), the EDF's duration, annotations and
+constant/non-finite runs come from it instead, and the EDF is not opened: the
+summary holds the same scan's results, made while downsampling had the EDF in
+memory.
 """
 
 from __future__ import annotations
@@ -22,6 +28,7 @@ from hypnose_eeg.io.repository_paths import (
     resolve_data_roots,
 )
 from hypnose_eeg.io.mne_io import default_channel_labels, import_mne, set_configured_channel_types
+from hypnose_eeg.io.source_summary import load_source_summary
 from hypnose_eeg.io.output_paths import (
     quality_control_output_path,
     recording_output_name,
@@ -88,14 +95,22 @@ def _true_runs(mask: np.ndarray, offset: int) -> list[tuple[int, int]]:
     return list(zip(starts.tolist(), ends.tolist()))
 
 
-def detect_signal_gaps(
-    raw: Any,
-    *,
-    min_gap_s: float = 1.0,
-    chunk_duration_s: float = 1800.0,
-) -> list[tuple[float, float]]:
-    """Find constant/non-finite runs in an MNE Raw without preloading it."""
+def signal_gap_samples(
+    raw: Any, *, min_gap_s: float = 0.0, chunk_duration_s: float = 1800.0
+) -> list[tuple[int, int]]:
+    """Constant/non-finite runs in an MNE Raw lasting `min_gap_s` or longer, as
+    merged `[start, end)` sample intervals, read in bounded chunks.
+
+    A sample belongs to a run when it is non-finite on any EEG/EMG channel, or
+    equal to its neighbour on either side on any of them; touching runs merge,
+    so a merged run is a stretch of such samples. Only that stretch's start is
+    carried between chunks, and a run is kept or dropped as it ends, so the
+    countless one-sample repeats of quantised data are never collected.
+    """
     sfreq = float(raw.info["sfreq"])
+    n_times = int(raw.n_times)
+    if n_times < 2:
+        return []
     chunk_samples = max(2, int(round(chunk_duration_s * sfreq)))
     picks = [
         index
@@ -105,30 +120,70 @@ def detect_signal_gaps(
     if not picks:
         picks = list(range(len(raw.ch_names)))
 
-    sample_intervals: list[tuple[int, int]] = []
-    for start in range(0, raw.n_times, chunk_samples):
-        read_start = max(0, start - 1)
-        stop = min(start + chunk_samples, raw.n_times)
-        data = raw.get_data(picks=picks, start=read_start, stop=stop)
-        if data.shape[1] < 2:
-            continue
-        equal_edge = np.any(data[:, 1:] == data[:, :-1], axis=0)
-        # Equal edges [start, end) describe samples [start, end] inclusively.
-        sample_intervals.extend(
-            (run_start, run_end + 1)
-            for run_start, run_end in _true_runs(equal_edge, offset=read_start)
-        )
-        nonfinite_sample = np.any(~np.isfinite(data), axis=0)
-        sample_intervals.extend(
-            _true_runs(nonfinite_sample, offset=read_start)
-        )
+    runs: list[tuple[int, int]] = []
+    open_start: int | None = None
 
-    merged_samples = _merge_intervals(sample_intervals)
+    def close(start: int, end: int) -> None:
+        if (end - start) / sfreq >= min_gap_s:
+            runs.append((start, end))
+
+    for start in range(0, n_times, chunk_samples):
+        stop = min(start + chunk_samples, n_times)
+        # One sample of context each side, for the edges into this chunk.
+        read_start, read_stop = max(0, start - 1), min(n_times, stop + 1)
+        data = raw.get_data(picks=picks, start=read_start, stop=read_stop)
+        in_run = np.any(~np.isfinite(data), axis=0)
+        equal_edge = np.any(data[:, 1:] == data[:, :-1], axis=0)
+        in_run[:-1] |= equal_edge
+        in_run[1:] |= equal_edge
+        in_run = in_run[start - read_start : stop - read_start]
+
+        changes = np.diff(in_run.astype(np.int8))
+        starts = (np.flatnonzero(changes == 1) + 1 + start).tolist()
+        ends = (np.flatnonzero(changes == -1) + 1 + start).tolist()
+        if in_run[0]:
+            starts.insert(0, start)
+        if in_run[-1]:
+            ends.append(stop)
+        if open_start is not None and not in_run[0]:
+            close(open_start, start)  # the last chunk's run ended at its edge
+            open_start = None
+        for run_start, run_end in zip(starts, ends):
+            if run_start == start and open_start is not None:
+                run_start = open_start  # continues the run the last chunk ended in
+                open_start = None
+            if run_end == stop and stop < n_times:
+                open_start = run_start  # may continue into the next chunk
+            else:
+                close(run_start, run_end)
+    if open_start is not None:
+        close(open_start, n_times)
+    return runs
+
+
+def gaps_at_least(
+    sample_intervals: Iterable[tuple[int, int]], sfreq: float, min_gap_s: float
+) -> list[tuple[float, float]]:
+    """The `[start, end)` sample runs lasting `min_gap_s` or longer, in seconds."""
     return [
         (start / sfreq, end / sfreq)
-        for start, end in merged_samples
+        for start, end in sample_intervals
         if (end - start) / sfreq >= min_gap_s
     ]
+
+
+def detect_signal_gaps(
+    raw: Any,
+    *,
+    min_gap_s: float = 1.0,
+    chunk_duration_s: float = 1800.0,
+) -> list[tuple[float, float]]:
+    """Find constant/non-finite runs in an MNE Raw without preloading it."""
+    return gaps_at_least(
+        signal_gap_samples(raw, min_gap_s=min_gap_s, chunk_duration_s=chunk_duration_s),
+        float(raw.info["sfreq"]),
+        min_gap_s,
+    )
 
 
 def _clock_time(meas_date: datetime | None, offset_s: float) -> str:
@@ -146,11 +201,30 @@ def collect_gaps(
     min_gap_s: float,
     chunk_duration_s: float,
 ) -> list[Gap]:
-    meas_date = raw.info.get("meas_date")
+    return build_gaps(
+        source,
+        path,
+        detect_signal_gaps(raw, min_gap_s=min_gap_s, chunk_duration_s=chunk_duration_s),
+        annotations=(
+            (float(annotation["onset"]), float(annotation["duration"]), str(annotation["description"]))
+            for annotation in raw.annotations
+        ),
+        meas_date=raw.info.get("meas_date"),
+    )
+
+
+def build_gaps(
+    source: str,
+    path: Path,
+    signal_gaps: Iterable[tuple[float, float]],
+    *,
+    annotations: Iterable[tuple[float, float, str]],
+    meas_date: datetime | None,
+) -> list[Gap]:
+    """Gap records from signal runs in seconds and `(onset, duration, description)`
+    annotations, keeping only the annotations that describe a gap."""
     gaps: list[Gap] = []
-    for start_s, end_s in detect_signal_gaps(
-        raw, min_gap_s=min_gap_s, chunk_duration_s=chunk_duration_s
-    ):
+    for start_s, end_s in signal_gaps:
         gaps.append(
             Gap(
                 source=source,
@@ -165,12 +239,9 @@ def collect_gaps(
             )
         )
 
-    for annotation in raw.annotations:
-        description = str(annotation["description"])
+    for start_s, duration_s, description in annotations:
         if not any(term in description.lower() for term in GAP_ANNOTATION_TERMS):
             continue
-        start_s = float(annotation["onset"])
-        duration_s = float(annotation["duration"])
         end_s = start_s + duration_s
         gaps.append(
             Gap(
@@ -199,24 +270,41 @@ def check_pair(
     max_longest_gap_s: float = 600.0,
 ) -> tuple[IntegrityResult, list[Gap]]:
     mne = import_mne()
-    edf = mne.io.read_raw_edf(
-        edf_path, preload=False, infer_types=True, verbose="ERROR"
-    )
-    set_configured_channel_types(edf, default_channel_labels())
-    fif = mne.io.read_raw_fif(fif_path, preload=False, verbose="ERROR")
-    try:
-        edf_duration_s = edf.n_times / float(edf.info["sfreq"])
-        fif_duration_s = fif.n_times / float(fif.info["sfreq"])
-        edf_gaps = collect_gaps(
-            edf,
-            "edf",
-            edf_path,
-            min_gap_s=min_gap_s,
-            chunk_duration_s=chunk_duration_s,
+    summary = load_source_summary(fif_path, edf_path)
+    gap_samples = summary.signal_gap_samples_for(min_gap_s) if summary is not None else None
+    if summary is not None and gap_samples is not None:
+        # Everything this check needs from the EDF was recorded while it was
+        # downsampled; opening it would read the whole file again.
+        print(f"EDF integrity from the downsample source summary: {summary.path}")
+        edf_duration_s = summary.n_times / summary.sfreq
+        edf_gaps = build_gaps(
+            "edf", edf_path, gaps_at_least(gap_samples, summary.sfreq, min_gap_s),
+            annotations=summary.annotations, meas_date=summary.meas_date,
         )
-    finally:
-        edf.close()
-        fif.close()
+        fif = mne.io.read_raw_fif(fif_path, preload=False, verbose="ERROR")
+        try:
+            fif_duration_s = fif.n_times / float(fif.info["sfreq"])
+        finally:
+            fif.close()
+    else:
+        edf = mne.io.read_raw_edf(
+            edf_path, preload=False, infer_types=True, verbose="ERROR"
+        )
+        set_configured_channel_types(edf, default_channel_labels())
+        fif = mne.io.read_raw_fif(fif_path, preload=False, verbose="ERROR")
+        try:
+            edf_duration_s = edf.n_times / float(edf.info["sfreq"])
+            fif_duration_s = fif.n_times / float(fif.info["sfreq"])
+            edf_gaps = collect_gaps(
+                edf,
+                "edf",
+                edf_path,
+                min_gap_s=min_gap_s,
+                chunk_duration_s=chunk_duration_s,
+            )
+        finally:
+            edf.close()
+            fif.close()
 
     duration_difference_s = fif_duration_s - edf_duration_s
     duration_ok = abs(duration_difference_s) <= duration_tolerance_s
