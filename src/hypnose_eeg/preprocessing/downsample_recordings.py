@@ -9,6 +9,10 @@ processing status and signal metadata in a CSV manifest. Reducing the sample rat
 lowers storage and computation while retaining frequencies below the new Nyquist
 limit.
 
+Resampling uses MNE's FFT method, padded to a length with no prime factor above
+5 (`fast_fft_npad`) rather than MNE's default next power of two, which for a
+recording just past one nearly doubles its working memory and time.
+
 While the full-rate signal is in memory it also records what later steps would
 otherwise read the whole EDF again for -- the clipping check's edge fractions,
 and the integrity check's duration, annotations and constant/non-finite runs --
@@ -22,10 +26,13 @@ from __future__ import annotations
 import argparse
 import gc
 from dataclasses import dataclass
+from fractions import Fraction
+from math import ceil, log2
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Literal, Sequence
 
 from hypnose_helpers.io.layout import parse_session_dirname, parse_subject_dirname
+from scipy import fft
 
 from hypnose_eeg.io.repository_paths import get_derivatives_root, get_rawdata_root
 from hypnose_eeg.io.mne_io import default_channel_labels, import_mne, set_configured_channel_types
@@ -49,6 +56,38 @@ from hypnose_eeg.utils.config import (
 )
 from hypnose_eeg.utils.epochs import choose_chunk_epochs
 from hypnose_eeg.utils.recording_selection import find_session_dirs, group_and_prefer_concatenated_recordings
+
+
+def fast_fft_npad(n_times: int, ratio: float) -> int | Literal["auto"]:
+    """The `npad` for MNE's FFT resampling that keeps both transforms fast and short.
+
+    MNE's `npad="auto"` pads each channel to the next power of two: up to twice
+    its length, and its memory and time grow with that length. Any length with
+    no prime factor above 5 transforms as fast, and one lies within a fraction
+    of a percent of the data. This returns MNE's per-end padding (it pads both
+    ends equally, so the padded length keeps the parity of `n_times`) for the
+    shortest such length that leaves at least MNE's own minimum padding --
+    or one at most 1 % longer whose resampled length (`length * ratio`) is a
+    whole number of that kind too, so the inverse transform is fast as well.
+    `"auto"` when no length shorter than MNE's power of two qualifies.
+
+    Only the frequency grid of the resampler's brick-wall filter changes: on a
+    194 h, 512 Hz recording, band power below 55 Hz matched `npad="auto"` to
+    1e-7 % per 4 s epoch, while time and peak memory fell by about 40 % and 33 %.
+    """
+    min_length = n_times + min(n_times // 8, 100) * 2  # MNE's own minimum padding
+    auto_length = 2 ** ceil(log2(min_length))
+    fraction = Fraction(ratio).limit_denominator(10_000)
+    shortest = None
+    length = fft.next_fast_len(min_length, real=True)
+    while length < auto_length and (shortest is None or length <= shortest * 1.01):
+        if (length - n_times) % 2 == 0:
+            shortest = length if shortest is None else shortest
+            inverse, remainder = divmod(length * fraction.numerator, fraction.denominator)
+            if not remainder and fft.next_fast_len(inverse, real=True) == inverse:
+                return (length - n_times) // 2
+        length = fft.next_fast_len(length + 1, real=True)
+    return "auto" if shortest is None else (shortest - n_times) // 2
 
 
 @dataclass(frozen=True)
@@ -191,7 +230,12 @@ class EdfDownsampler:
         )
 
         if original_sample_rate_hz != self.target_sample_rate_hz:
-            raw.resample(self.target_sample_rate_hz)
+            raw.resample(
+                self.target_sample_rate_hz,
+                npad=fast_fft_npad(
+                    raw.n_times, self.target_sample_rate_hz / original_sample_rate_hz
+                ),
+            )
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         raw.save(output_path, overwrite=self.overwrite)
