@@ -30,7 +30,7 @@ from hypnose_eeg.io.output_paths import (
     save_csv,
 )
 from hypnose_eeg.io.repository_paths import resolve_data_roots
-from hypnose_eeg.qc.recording_integrity import check_pair
+from hypnose_eeg.qc.recording_integrity import IntegrityResult, check_pair
 from hypnose_eeg.utils.recording_selection import select_recordings
 from hypnose_eeg.qc.artifacts import (
     build_artifact_report,
@@ -559,6 +559,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def integrity_section_status(integrity: IntegrityResult, duration_tolerance_s: float) -> str:
+    """`fail` when the FIF's duration does not match its EDF's (less any trimmed
+    all-zero tail); `review` when downsampling, or concatenation for any of the
+    EDF's parts, trimmed such a tail; else `pass`."""
+    if abs(integrity.edf_fif_difference_s) > duration_tolerance_s:
+        return "fail"
+    trimmed = (
+        integrity.edf_trailing_zeros_trimmed_s
+        or integrity.concat_parts_trailing_zeros_trimmed_s
+    )
+    return "review" if trimmed else "pass"
+
+
 def run_qc(
     edf_path: Path,
     fif_path: Path,
@@ -588,18 +601,30 @@ def run_qc(
         max_gap_percent=qc_thresholds.max_gap_percent,
         max_longest_gap_s=qc_thresholds.max_longest_gap_s,
     )
-    duration_ok = abs(integrity.edf_fif_difference_s) <= qc_thresholds.duration_tolerance_s
-    integrity_status = "pass" if duration_ok else "fail"
+    trimmed_s = integrity.edf_trailing_zeros_trimmed_s
+    parts_trimmed_s = integrity.concat_parts_trailing_zeros_trimmed_s
     _section(
         sections,
         "recording_integrity",
-        integrity_status,
+        integrity_section_status(integrity, qc_thresholds.duration_tolerance_s),
         "edf_fif_duration_difference_s",
         integrity.edf_fif_difference_s,
         qc_thresholds.duration_tolerance_s,
         f"{len(gaps)} gap(s) detected ({integrity.edf_gap_total_s:.1f}s total, "
         f"{integrity.edf_gap_percent:.2f}% of recording, "
-        f"longest {integrity.edf_longest_gap_s:.1f}s)",
+        f"longest {integrity.edf_longest_gap_s:.1f}s)"
+        + (
+            f"; the EDF's last {trimmed_s / 3600:.2f} h were all zeros and were "
+            f"trimmed from the FIF ({trimmed_s:.1f}s of {integrity.edf_duration_s:.1f}s)"
+            if trimmed_s
+            else ""
+        )
+        + (
+            f"; {parts_trimmed_s / 3600:.2f} h of all-zero tails were cut off the "
+            "concatenated parts before joining (see the concat_part_zeros_trimmed gaps)"
+            if parts_trimmed_s
+            else ""
+        ),
     )
     for gap in gaps:
         _review(

@@ -498,13 +498,16 @@ values raise `ValueError`.
 
 ## Output provenance
 
-Artifact detection, sleep scoring, and the QC summary each write a
+Downsampling, artifact detection, sleep scoring, and the QC summary each write a
 `<output stem>_provenance.json` sidecar beside their outputs recording the git
 commit of this checkout (with a `dirty` flag when the working tree had
 uncommitted edits), when the step ran, the command line, the inputs consumed,
 and the parameters that determine the result. Sleep scoring additionally
 records which model was used, identified by SHA-256 content hash as well as by
-path, so a replaced `model.pickle` is still distinguishable:
+path, so a replaced `model.pickle` is still distinguishable. Downsampling
+records the resampling padding and its `trailing_zeros` trim: whether trimming
+was on, its minimum, and the EDF's samples kept and trimmed. Sleep scoring's
+sidecar looks like this:
 
 ```json
 {
@@ -638,6 +641,50 @@ as the one it was made with; otherwise they read the EDF as before. The values
 are the same either way. Turn it off with `--no-source-summary` or
 `preprocessing.downsample.source_summary: false`. Sleep scoring still reads the
 EDF itself, since Somnotate loads and resamples it on its own.
+
+Some exported EDFs carry on long after their signal stops, every channel
+holding 0. The April 2026 exports all end at 2026-05-05 17:23, however little
+was recorded; sub-055 ses-009's `recording-002` has signal for its first 22 h
+and then 171 h of zeros. Downsampling scans back from the end of the EDF
+before loading it. If every channel holds the value it ends on, and that value
+is within 0.1 µV of 0, for at least `preprocessing.downsample.trailing_zeros_min_s`
+(1 s), that run is cut off. The file stores a 0, but its scaling can read it
+back as a tiny constant, such as 0.00045 µV. A recording that is zero
+throughout fails with that reason. The FIF gets a zero-duration
+`TRAILING_ZEROS_TRIMMED <seconds>s` annotation, the manifest gets a
+`trailing_zeros_trimmed_s` column, and the downsample provenance records the
+samples kept and trimmed (see [Output provenance](#output-provenance)). The QC
+integrity check then reports the tail (see
+[Recording integrity checks](#recording-integrity-checks)). Keep the tail with
+`--keep-trailing-zeros` or `trim_trailing_zeros: false`.
+
+Concatenation cuts the same kind of tail off each part before joining the
+parts (`preprocessing.concatenate.trim_trailing_zeros` and
+`trailing_zeros_min_s`, or `--keep-trailing-zeros`). Without this, a part whose
+zeros ran past the next part's start made the two overlap. The overlap was
+clipped to no gap, so the next part was placed after the zeros, days later
+than it was recorded. In `sub-053 ses-009`, for example, `recording-002`'s
+data landed about 190 h late.
+
+With the tails cut off, the parts' start times place them correctly. Only the
+parts' real data is loaded, and parts that still overlap are reported with a
+warning.
+
+Each trimmed part is marked in the concatenated EDF with a zero-duration
+`CONCAT_PART_TRAILING_ZEROS_TRIMMED <seconds>s <part>` annotation in its last
+kept second, and the concatenation manifest's `trailing_zeros_trimmed_seconds`
+lists every part's trim. The downsample provenance and the QC integrity check
+report these trims too. A part that is zero throughout fails the session with
+that reason; leave it out with `--session-dir ... --recordings ...`.
+
+Concatenated EDFs built before this change still have the misplaced parts.
+Rebuild them with `--overwrite`, then downsample again with `--overwrite`.
+
+Resampling uses MNE's FFT method. It pads each channel to the shortest length
+whose only prime factors are 2, 3 and 5, rather than MNE's default next power
+of two. On a 194 h recording that cut padding from 1.5× to 1.004× the data.
+Time per channel fell from 33 s to 19.5 s, peak memory per channel fell from
+21.5 to 14.4 GB, and band power below 55 Hz was unchanged to within 1e-7 %.
 
 Before scoring, the artifact prescan looks through the downsampled FIF for long
 stretches of unusable signal, which scoring then leaves out. It needs no sleep
@@ -882,7 +929,22 @@ python -m hypnose_eeg.qc.recording_integrity \
 Compare one raw EDF with its derivative FIF, scanning only the EDF for gaps and
 opening the FIF only for duration metadata. When downsampling left a matching
 source summary beside the FIF, the EDF's duration, annotations and gaps come
-from it and the EDF is not opened:
+from it and the EDF is not opened. When the FIF is marked
+`TRAILING_ZEROS_TRIMMED`, the check does the following:
+
+- It compares the FIF with the EDF less the trimmed tail (`edf_fif_difference_s`).
+- It reports the tail as a `trailing_zeros_trimmed` gap and in
+  `edf_trailing_zeros_trimmed_s`.
+- It scans only the part of the EDF that was kept.
+- It sets the recording, and the QC summary's `recording_integrity` section, to
+  `review`.
+
+A concatenated EDF whose parts were cut short of their zero tails is also sent
+to review. Each part's trim is reported as a zero-length
+`concat_part_zeros_trimmed` gap where that part's data stops, and their total
+is reported in `concat_parts_trailing_zeros_trimmed_s`.
+
+To check one EDF against its FIF:
 
 ```bash
 python -m hypnose_eeg.qc.recording_integrity \

@@ -6,6 +6,17 @@ compatible, concatenates them in filename or explicitly supplied order, and adds
 annotations at every join so downstream analyses can identify the boundaries.
 It writes a combined recording and a CSV manifest describing successes, skips,
 and failures. Existing outputs are preserved unless overwrite is requested.
+
+Before joining, each part is cut short of a run at its end in which every
+channel holds 0, lasting at least `preprocessing.concatenate.trailing_zeros_min_s`
+(`hypnose_eeg.utils.trailing_zeros`). Some exports run on for days after their
+signal stops. A tail running past the next part's start had made that part
+overlap, and the overlap was clipped to no gap, which placed the next part days
+late. Without the tails, the parts' start times place them correctly, and only
+the parts' real data is loaded. Each trimmed part is marked in the output with
+a zero-duration `CONCAT_PART_TRAILING_ZEROS_TRIMMED <seconds>s <part>`
+annotation, and the manifest lists every part's trim. `--keep-trailing-zeros`,
+or `trim_trailing_zeros: false`, keeps the tails.
 """
 
 from __future__ import annotations
@@ -25,6 +36,15 @@ from hypnose_eeg.io.mne_io import export_raw_edf, import_mne
 from hypnose_eeg.io.output_paths import save_csv_rows
 from hypnose_eeg.utils.config import coalesce, load_config, nested_get
 from hypnose_eeg.utils.recording_selection import DEFAULT_TRIMMED_SUFFIX, find_session_dirs
+from hypnose_eeg.utils.trailing_zeros import (
+    DEFAULT_TRAILING_ZEROS_MIN_S,
+    concat_part_description,
+    trim_trailing_zeros,
+)
+
+# Parts that still overlap by more than this, once their zero tails are cut
+# off, are reported: their clocks or files disagree.
+OVERLAP_WARNING_S = 1.0
 
 
 @dataclass(frozen=True)
@@ -40,12 +60,17 @@ class ConcatenationResult:
     n_samples: int | None = None
     duration_seconds: float | None = None
     gap_seconds: list[float] | None = None
+    trailing_zeros_trimmed_seconds: list[float] | None = None
     existing_outputs: list[str] | None = None
     error: str | None = None
 
 
 class EdfSessionConcatenator:
-    """Concatenate session folders that contain multiple EDF recordings."""
+    """Concatenate session folders that contain multiple EDF recordings.
+
+    `trailing_zeros_min_s` is the shortest all-zero tail cut off each part
+    before joining; None keeps every tail.
+    """
 
     def __init__(
         self,
@@ -54,11 +79,13 @@ class EdfSessionConcatenator:
         edf_pattern: str = "**/*.edf",
         overwrite: bool = False,
         trimmed_suffix: str = DEFAULT_TRIMMED_SUFFIX,
+        trailing_zeros_min_s: float | None = DEFAULT_TRAILING_ZEROS_MIN_S,
     ) -> None:
         self.source_dir = Path(source_dir)
         self.sink_dir = Path(sink_dir) if sink_dir is not None else None
         self.edf_pattern = edf_pattern
         self.overwrite = overwrite
+        self.trailing_zeros_min_s = trailing_zeros_min_s
         # Matches trim_duplicate_channels.py's preprocessing.trim_channels.output_suffix
         # so a trimmed recording is preferred here under whatever suffix that step used.
         self.trimmed_suffix = trimmed_suffix.lower()
@@ -258,10 +285,14 @@ class EdfSessionConcatenator:
                 error=info_error,
             )
 
-        gaps_seconds = self._gaps_seconds(raws)
+        trimmed_seconds = [self._trim_trailing_zeros(raw, file) for raw, file in zip(raws, files)]
+        gaps_seconds = self._gaps_seconds(raws, files)
         boundary_onsets = self._boundary_onsets(raws, gaps_seconds)
         concatenated = self._build_concatenated_raw(mne, raws, gaps_seconds)
         self._add_boundary_annotations(concatenated, boundary_onsets, boundary_markers)
+        self._add_trim_annotations(
+            concatenated, raws, files, [0.0, *boundary_onsets], trimmed_seconds
+        )
 
         edf_output_path.parent.mkdir(parents=True, exist_ok=True)
         self._export_raw_edf(concatenated, edf_output_path)
@@ -278,6 +309,7 @@ class EdfSessionConcatenator:
             n_samples=concatenated.n_times,
             duration_seconds=concatenated.n_times / float(concatenated.info["sfreq"]),
             gap_seconds=gaps_seconds,
+            trailing_zeros_trimmed_seconds=trimmed_seconds,
             status="written",
         )
         del concatenated, raws
@@ -341,6 +373,7 @@ class EdfSessionConcatenator:
             "n_samples",
             "duration_seconds",
             "gap_seconds",
+            "trailing_zeros_trimmed_seconds",
             "existing_outputs",
             "error",
         ]
@@ -359,13 +392,28 @@ class EdfSessionConcatenator:
             for previous, current in zip(files, files[1:])
         ]
 
-    def _gaps_seconds(self, raws: list[Any]) -> list[float]:
+    def _trim_trailing_zeros(self, raw: Any, file: Path) -> float:
+        """Cut the unloaded part `raw` short of its zero tail; the seconds cut."""
+        n_times = raw.n_times
+        kept = trim_trailing_zeros(raw, self.trailing_zeros_min_s, file.name)
+        return (n_times - kept) / float(raw.info["sfreq"])
+
+    def _gaps_seconds(self, raws: list[Any], files: list[Path] | None = None) -> list[float]:
+        names = [file.name for file in files] if files is not None else [None] * len(raws)
         return [
-            self._gap_seconds(previous_raw, current_raw)
-            for previous_raw, current_raw in zip(raws, raws[1:])
+            self._gap_seconds(previous_raw, current_raw, previous_name, current_name)
+            for previous_raw, current_raw, previous_name, current_name in zip(
+                raws, raws[1:], names, names[1:]
+            )
         ]
 
-    def _gap_seconds(self, previous_raw: Any, current_raw: Any) -> float:
+    def _gap_seconds(
+        self,
+        previous_raw: Any,
+        current_raw: Any,
+        previous_name: str | None = None,
+        current_name: str | None = None,
+    ) -> float:
         previous_meas_date = previous_raw.info.get("meas_date")
         current_meas_date = current_raw.info.get("meas_date")
         if previous_meas_date is None or current_meas_date is None:
@@ -374,7 +422,14 @@ class EdfSessionConcatenator:
         previous_end = previous_meas_date + timedelta(
             seconds=previous_raw.n_times / float(previous_raw.info["sfreq"])
         )
-        return max((current_meas_date - previous_end).total_seconds(), 0.0)
+        gap_seconds = (current_meas_date - previous_end).total_seconds()
+        if gap_seconds < -OVERLAP_WARNING_S:
+            print(
+                f"WARNING: {current_name or 'a part'} starts {-gap_seconds:.1f} s before "
+                f"{previous_name or 'the part before it'} ends; it is placed straight "
+                "after it, so its times are late by that much."
+            )
+        return max(gap_seconds, 0.0)
 
     def _build_concatenated_raw(
         self,
@@ -458,6 +513,25 @@ class EdfSessionConcatenator:
                 description=description,
             )
 
+    def _add_trim_annotations(
+        self,
+        raw: Any,
+        parts: list[Any],
+        files: list[Path],
+        part_onsets: list[float],
+        trimmed_seconds: list[float],
+    ) -> None:
+        """Mark each part cut short of a zero tail, in the part's last kept second
+        (an onset at the very end of the recording would fall outside it)."""
+        for part, file, onset, seconds in zip(parts, files, part_onsets, trimmed_seconds):
+            if seconds:
+                end = onset + part.n_times / float(part.info["sfreq"])
+                raw.annotations.append(
+                    onset=max(onset, end - 1.0),
+                    duration=0.0,
+                    description=concat_part_description(seconds, file.name),
+                )
+
     def _export_raw_edf(self, raw: Any, output_path: Path) -> None:
         export_raw_edf(raw, output_path, overwrite=self.overwrite)
 
@@ -507,6 +581,9 @@ def _result_to_row(result: ConcatenationResult) -> dict[str, Any]:
     row["recordings"] = "|".join(result.recordings)
     row["boundary_markers"] = "|".join(result.boundary_markers)
     row["gap_seconds"] = "|".join(f"{gap:.3f}" for gap in result.gap_seconds or [])
+    row["trailing_zeros_trimmed_seconds"] = "|".join(
+        f"{seconds:.3f}" for seconds in result.trailing_zeros_trimmed_seconds or []
+    )
     row["existing_outputs"] = "|".join(result.existing_outputs or [])
     row["error"] = result.error or ""
     return row
@@ -559,6 +636,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--session", default=None, help="Session number, for example 1 or ses-1."
     )
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing outputs.")
+    parser.add_argument(
+        "--keep-trailing-zeros",
+        action="store_true",
+        help="Join whole parts, including a run at each part's end where every "
+        "channel is 0 (cut off by default).",
+    )
     parser.add_argument("--first", action="store_true", help="Concatenate only the first matching session.")
     parser.add_argument("--dry-run", action="store_true", help="Preview matching sessions without writing files.")
     parser.add_argument(
@@ -609,12 +692,26 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
     )
 
+    concatenate_config = ("preprocessing", "concatenate")
+    trim_zeros = not args.keep_trailing_zeros and coalesce(
+        nested_get(config, (*concatenate_config, "trim_trailing_zeros")), True
+    )
     concatenator = EdfSessionConcatenator(
         source_dir=source_dir,
         sink_dir=sink_dir,
         edf_pattern=edf_pattern,
         overwrite=args.overwrite,
         trimmed_suffix=trimmed_suffix,
+        trailing_zeros_min_s=(
+            float(
+                coalesce(
+                    nested_get(config, (*concatenate_config, "trailing_zeros_min_s")),
+                    DEFAULT_TRAILING_ZEROS_MIN_S,
+                )
+            )
+            if trim_zeros
+            else None
+        ),
     )
 
     if (args.session_dir is None) != (args.recordings is None):

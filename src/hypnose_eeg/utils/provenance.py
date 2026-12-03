@@ -1,7 +1,7 @@
 """Record which code and inputs produced a derivative output.
 
-Every stage that writes a derivative (artifact detection, sleep scoring,
-quality control) writes a `<output stem>_provenance.json` sidecar beside it
+Every stage that writes a derivative (downsampling, artifact detection, sleep
+scoring, quality control) writes a `<output stem>_provenance.json` sidecar beside it
 naming the git commit of this checkout, when it ran, and the stage-specific
 parameters that determine the result -- for sleep scoring, which model was
 used, identified by content hash as well as by path so a replaced model file

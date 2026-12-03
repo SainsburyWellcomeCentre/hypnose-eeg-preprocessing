@@ -10,6 +10,17 @@ When `downsample_recordings.py` left a source summary beside the FIF
 constant/non-finite runs come from it instead, and the EDF is not opened: the
 summary holds the same scan's results, made while downsampling had the EDF in
 memory.
+
+A FIF that downsampling cut an all-zero tail off is marked
+`TRAILING_ZEROS_TRIMMED <seconds>s` (`hypnose_eeg.utils.trailing_zeros`). The
+check then compares the FIF with the EDF less that tail
+(`edf_fif_difference_s`), reports the tail as a `trailing_zeros_trimmed` gap
+and in `edf_trailing_zeros_trimmed_s`, scans only the rest of the EDF, and
+sends the recording to review. A concatenated EDF's parts that concatenation
+cut short of their zero tails (`CONCAT_PART_TRAILING_ZEROS_TRIMMED`) are
+reported the same way: one zero-length `concat_part_zeros_trimmed` gap each
+where the part's data stops, their total in
+`concat_parts_trailing_zeros_trimmed_s`, and review.
 """
 
 from __future__ import annotations
@@ -40,6 +51,11 @@ from hypnose_eeg.utils.config import (
     with_overrides,
 )
 from hypnose_eeg.utils.recording_selection import pair_recordings, select_recordings
+from hypnose_eeg.utils.trailing_zeros import (
+    concat_part_trims,
+    drop_trimmed_tail,
+    trimmed_seconds,
+)
 
 
 GAP_ANNOTATION_TERMS = ("gap", "boundary", "discontinu", "dropout", "missing")
@@ -60,11 +76,17 @@ class Gap:
 
 @dataclass(frozen=True)
 class IntegrityResult:
+    """One EDF/FIF pair. `edf_fif_difference_s` is the FIF's duration less the
+    EDF's, after the all-zero tail downsampling trimmed
+    (`edf_trailing_zeros_trimmed_s`) is taken off the EDF's."""
+
     recording: str
     edf_path: str
     fif_path: str
     edf_duration_s: float
     fif_duration_s: float
+    edf_trailing_zeros_trimmed_s: float
+    concat_parts_trailing_zeros_trimmed_s: float
     edf_fif_difference_s: float
     edf_gap_count: int
     edf_gap_total_s: float
@@ -205,12 +227,16 @@ def collect_gaps(
         source,
         path,
         detect_signal_gaps(raw, min_gap_s=min_gap_s, chunk_duration_s=chunk_duration_s),
-        annotations=(
-            (float(annotation["onset"]), float(annotation["duration"]), str(annotation["description"]))
-            for annotation in raw.annotations
-        ),
+        annotations=_annotation_tuples(raw),
         meas_date=raw.info.get("meas_date"),
     )
+
+
+def _annotation_tuples(raw: Any) -> list[tuple[float, float, str]]:
+    return [
+        (float(annotation["onset"]), float(annotation["duration"]), str(annotation["description"]))
+        for annotation in raw.annotations
+    ]
 
 
 def build_gaps(
@@ -240,6 +266,21 @@ def build_gaps(
         )
 
     for start_s, duration_s, description in annotations:
+        for _onset, trimmed_s, part in concat_part_trims([(start_s, duration_s, description)]):
+            gaps.append(
+                Gap(
+                    source=source,
+                    path=str(path),
+                    kind="concat_part_zeros_trimmed",
+                    start_s=start_s,
+                    end_s=start_s,
+                    duration_s=0.0,
+                    start_time=_clock_time(meas_date, start_s),
+                    end_time=_clock_time(meas_date, start_s),
+                    detail=f"{part}: its last {trimmed_s / 3600:.2f} h ({trimmed_s:.1f}s) "
+                    "held 0 on every channel and were cut off before concatenation.",
+                )
+            )
         if not any(term in description.lower() for term in GAP_ANNOTATION_TERMS):
             continue
         end_s = start_s + duration_s
@@ -257,6 +298,25 @@ def build_gaps(
             )
         )
     return sorted(gaps, key=lambda gap: (gap.start_s, gap.kind))
+
+
+def trailing_zeros_gap(
+    path: Path, edf_duration_s: float, trimmed_s: float, meas_date: datetime | None
+) -> Gap:
+    """The EDF's all-zero tail that downsampling left out of the FIF."""
+    start_s = edf_duration_s - trimmed_s
+    return Gap(
+        source="edf",
+        path=str(path),
+        kind="trailing_zeros_trimmed",
+        start_s=start_s,
+        end_s=edf_duration_s,
+        duration_s=trimmed_s,
+        start_time=_clock_time(meas_date, start_s),
+        end_time=_clock_time(meas_date, edf_duration_s),
+        detail="Every channel holds 0 (within 0.1 uV) from here to the end of "
+        "the EDF; trimmed from the FIF when downsampling.",
+    )
 
 
 def check_pair(
@@ -277,13 +337,18 @@ def check_pair(
         # downsampled; opening it would read the whole file again.
         print(f"EDF integrity from the downsample source summary: {summary.path}")
         edf_duration_s = summary.n_times / summary.sfreq
+        meas_date = summary.meas_date
+        annotations = list(summary.annotations)
+        # The summary's gaps and annotations already cover only the part of the
+        # EDF the FIF kept.
         edf_gaps = build_gaps(
             "edf", edf_path, gaps_at_least(gap_samples, summary.sfreq, min_gap_s),
-            annotations=summary.annotations, meas_date=summary.meas_date,
+            annotations=annotations, meas_date=meas_date,
         )
         fif = mne.io.read_raw_fif(fif_path, preload=False, verbose="ERROR")
         try:
             fif_duration_s = fif.n_times / float(fif.info["sfreq"])
+            trimmed_s = trimmed_seconds(fif.annotations)
         finally:
             fif.close()
     else:
@@ -295,6 +360,10 @@ def check_pair(
         try:
             edf_duration_s = edf.n_times / float(edf.info["sfreq"])
             fif_duration_s = fif.n_times / float(fif.info["sfreq"])
+            trimmed_s = trimmed_seconds(fif.annotations)
+            meas_date = edf.info.get("meas_date")
+            drop_trimmed_tail(edf, trimmed_s)  # reported below as one gap, not scanned
+            annotations = _annotation_tuples(edf)
             edf_gaps = collect_gaps(
                 edf,
                 "edf",
@@ -305,8 +374,11 @@ def check_pair(
         finally:
             edf.close()
             fif.close()
+    if trimmed_s:
+        edf_gaps.append(trailing_zeros_gap(edf_path, edf_duration_s, trimmed_s, meas_date))
+    parts_trimmed_s = sum(seconds for _onset, seconds, _part in concat_part_trims(annotations))
 
-    duration_difference_s = fif_duration_s - edf_duration_s
+    duration_difference_s = fif_duration_s - (edf_duration_s - trimmed_s)
     duration_ok = abs(duration_difference_s) <= duration_tolerance_s
     merged_gaps = _merge_intervals((gap.start_s, gap.end_s) for gap in edf_gaps)
     gap_durations = [end_s - start_s for start_s, end_s in merged_gaps]
@@ -314,13 +386,16 @@ def check_pair(
     gap_percent = 100.0 * gap_total_s / edf_duration_s if edf_duration_s else 0.0
     longest_gap_s = max(gap_durations, default=0.0)
     gap_review = gap_percent >= max_gap_percent or longest_gap_s > max_longest_gap_s
-    status = "pass" if duration_ok and not gap_review else "review"
+    trimmed_any = bool(trimmed_s or parts_trimmed_s)
+    status = "pass" if duration_ok and not gap_review and not trimmed_any else "review"
     result = IntegrityResult(
         recording=edf_path.stem,
         edf_path=str(edf_path),
         fif_path=str(fif_path),
         edf_duration_s=edf_duration_s,
         fif_duration_s=fif_duration_s,
+        edf_trailing_zeros_trimmed_s=trimmed_s,
+        concat_parts_trailing_zeros_trimmed_s=parts_trimmed_s,
         edf_fif_difference_s=duration_difference_s,
         edf_gap_count=len(edf_gaps),
         edf_gap_total_s=gap_total_s,
@@ -525,9 +600,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         result, pair_gaps = check_pair_against(edf_path, fif_path, thresholds)
         results.append(result)
         gaps.extend(pair_gaps)
+        trimmed = (
+            f"trailing zeros trimmed={result.edf_trailing_zeros_trimmed_s:.3f}s, "
+            if result.edf_trailing_zeros_trimmed_s
+            else ""
+        ) + (
+            f"zeros trimmed from concatenated parts="
+            f"{result.concat_parts_trailing_zeros_trimmed_s:.3f}s, "
+            if result.concat_parts_trailing_zeros_trimmed_s
+            else ""
+        )
         print(
             f"  {result.status}: EDF={result.edf_duration_s:.3f}s, "
-            f"FIF={result.fif_duration_s:.3f}s, "
+            f"FIF={result.fif_duration_s:.3f}s, {trimmed}"
             f"difference={result.edf_fif_difference_s:+.3f}s, "
             f"gaps={len(pair_gaps)} ({result.edf_gap_total_s:.3f}s, "
             f"{result.edf_gap_percent:.3f}% of recording, "

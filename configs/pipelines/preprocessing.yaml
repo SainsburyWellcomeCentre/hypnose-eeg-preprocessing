@@ -11,6 +11,12 @@ preprocessing:
   concatenate:
     sink_dir: null
     manifest: null
+    # Cut each part short of a run at its end where every channel holds 0 and
+    # which lasts at least trailing_zeros_min_s, before joining: a tail running
+    # past the next part's start placed that part days late. Each trimmed part is
+    # marked CONCAT_PART_TRAILING_ZEROS_TRIMMED <seconds>s <part> in the output.
+    trim_trailing_zeros: true
+    trailing_zeros_min_s: 1.0
   downsample:
     target_sfreq: 128
     manifest: null
@@ -18,6 +24,12 @@ preprocessing:
     # is in memory, so prescan, artifact detection and QC need not read the whole
     # EDF again (<edf stem>_source-summary.npz beside the FIF).
     source_summary: true
+    # Cut off a run at the end of the EDF where every channel holds 0 and which
+    # lasts at least trailing_zeros_min_s, before loading it: some exports run on
+    # for days after the signal stops. The FIF is marked
+    # TRAILING_ZEROS_TRIMMED <seconds>s and the integrity QC reports the tail.
+    trim_trailing_zeros: true
+    trailing_zeros_min_s: 1.0
   trim_channels:
     # Duplicate channel labels are dropped automatically; --keep-first N on the
     # command line is the manual alternative and is deliberately not configurable.

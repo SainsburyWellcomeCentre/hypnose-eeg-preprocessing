@@ -43,6 +43,7 @@ from hypnose_eeg.utils.epochs import (
     epoch_batch,
 )
 from hypnose_eeg.utils.recording_selection import select_recordings
+from hypnose_eeg.utils.trailing_zeros import drop_trimmed_tail, trimmed_seconds
 
 
 @dataclass(frozen=True)
@@ -423,7 +424,8 @@ def clipping_check_source(
     Returns `(edge_source, edge_fractions, origin)` for `extract_features`:
     the downsample step's source summary when it matches the EDF and this
     check (origin `edf_source_summary`, no EDF opened), else the EDF itself
-    (`edf`), else nothing (`fif`, with a warning) when no EDF is known.
+    (`edf`), else nothing (`fif`, with a warning) when no EDF is known. An EDF
+    whose all-zero tail the FIF was trimmed of is cropped to the part kept.
     """
     if edf_path is not None:
         summary = load_source_summary(fif_path, edf_path)
@@ -437,6 +439,8 @@ def clipping_check_source(
                 print(f"Clipping check source: {edf_path} (downsample source summary)")
                 return None, fractions, "edf_source_summary"
     edge_source = read_edge_source(edf_path)
+    if edge_source is not None:
+        drop_trimmed_tail(edge_source, trimmed_seconds(raw.annotations))
     return edge_source, None, "edf" if edge_source is not None else "fif"
 
 

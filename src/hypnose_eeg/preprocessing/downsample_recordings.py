@@ -13,6 +13,15 @@ Resampling uses MNE's FFT method, padded to a length with no prime factor above
 5 (`fast_fft_npad`) rather than MNE's default next power of two, which for a
 recording just past one nearly doubles its working memory and time.
 
+A run of samples at the end of the EDF in which every channel is exactly 0,
+lasting at least `preprocessing.downsample.trailing_zeros_min_s`, is cut off
+before the EDF is loaded (`hypnose_eeg.utils.trailing_zeros`): some exports
+carry days of it after the signal stops. The FIF is marked with a
+`TRAILING_ZEROS_TRIMMED <seconds>s` annotation, which the integrity QC reports;
+`--keep-trailing-zeros` or `trim_trailing_zeros: false` keeps the tail. Each
+FIF written gets a `<fif stem>_provenance.json` sidecar recording the
+resampling and any trim.
+
 While the full-rate signal is in memory it also records what later steps would
 otherwise read the whole EDF again for -- the clipping check's edge fractions,
 and the integrity check's duration, annotations and constant/non-finite runs --
@@ -55,7 +64,15 @@ from hypnose_eeg.utils.config import (
     nested_get,
 )
 from hypnose_eeg.utils.epochs import choose_chunk_epochs
+from hypnose_eeg.utils.provenance import write_provenance
 from hypnose_eeg.utils.recording_selection import find_session_dirs, group_and_prefer_concatenated_recordings
+from hypnose_eeg.utils.trailing_zeros import (
+    DEFAULT_TRAILING_ZEROS_MIN_S,
+    concat_part_trims,
+    mark_trimmed,
+    trim_trailing_zeros,
+)
+
 
 
 def fast_fft_npad(n_times: int, ratio: float) -> int | Literal["auto"]:
@@ -75,6 +92,7 @@ def fast_fft_npad(n_times: int, ratio: float) -> int | Literal["auto"]:
     194 h, 512 Hz recording, band power below 55 Hz matched `npad="auto"` to
     1e-7 % per 4 s epoch, while time and peak memory fell by about 40 % and 33 %.
     """
+    n_times = int(n_times)  # a numpy integer would leak into the provenance JSON as text
     min_length = n_times + min(n_times // 8, 100) * 2  # MNE's own minimum padding
     auto_length = 2 ** ceil(log2(min_length))
     fraction = Fraction(ratio).limit_denominator(10_000)
@@ -133,12 +151,17 @@ class DownsampleResult:
     n_channels: int | None = None
     n_samples: int | None = None
     duration_seconds: float | None = None
+    trailing_zeros_trimmed_s: float | None = None
     source_summary_path: str | None = None
     error: str | None = None
 
 
 class EdfDownsampler:
-    """Downsample EDF recordings and save MNE FIF files under derivatives."""
+    """Downsample EDF recordings and save MNE FIF files under derivatives.
+
+    `trailing_zeros_min_s` is the shortest all-zero tail cut off before
+    downsampling; None keeps every tail.
+    """
 
     def __init__(
         self,
@@ -148,6 +171,7 @@ class EdfDownsampler:
         edf_pattern: str = "**/*.edf",
         overwrite: bool = False,
         source_summary: SourceSummarySettings | None = None,
+        trailing_zeros_min_s: float | None = DEFAULT_TRAILING_ZEROS_MIN_S,
     ) -> None:
         self.source_dir = Path(source_dir)
         self.sink_dir = Path(sink_dir)
@@ -155,6 +179,7 @@ class EdfDownsampler:
         self.edf_pattern = edf_pattern
         self.overwrite = overwrite
         self.source_summary = source_summary
+        self.trailing_zeros_min_s = trailing_zeros_min_s
 
     def find_edf_files(self) -> list[Path]:
         if not self.source_dir.exists():
@@ -220,22 +245,27 @@ class EdfDownsampler:
             )
 
         identity = edf_identity(edf_path)
-        raw = mne.io.read_raw_edf(edf_path, preload=True, infer_types=True, verbose=True)
+        raw = mne.io.read_raw_edf(edf_path, preload=False, infer_types=True, verbose=True)
         set_configured_channel_types(raw, default_channel_labels())
         original_sample_rate_hz = float(raw.info["sfreq"])
+        edf_n_times = int(raw.n_times)
+        kept_n_times = trim_trailing_zeros(raw, self.trailing_zeros_min_s, edf_path.name)
+        trimmed_s = (edf_n_times - kept_n_times) / original_sample_rate_hz
+        raw.load_data()
         summary = (
-            self._summarise_source(raw, edf_path, output_path, identity)
+            self._summarise_source(raw, edf_path, output_path, identity, edf_n_times)
             if self.source_summary is not None
             else None
         )
 
+        npad = None
         if original_sample_rate_hz != self.target_sample_rate_hz:
-            raw.resample(
-                self.target_sample_rate_hz,
-                npad=fast_fft_npad(
-                    raw.n_times, self.target_sample_rate_hz / original_sample_rate_hz
-                ),
+            npad = fast_fft_npad(
+                raw.n_times, self.target_sample_rate_hz / original_sample_rate_hz
             )
+            raw.resample(self.target_sample_rate_hz, npad=npad)
+        if trimmed_s:
+            mark_trimmed(raw, trimmed_s)
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         raw.save(output_path, overwrite=self.overwrite)
@@ -251,18 +281,63 @@ class EdfDownsampler:
             n_channels=len(raw.ch_names),
             n_samples=raw.n_times,
             duration_seconds=raw.n_times / float(raw.info["sfreq"]),
+            trailing_zeros_trimmed_s=trimmed_s,
             source_summary_path=str(summary.path) if summary is not None else None,
+        )
+        write_provenance(
+            "downsample",
+            outputs=[output_path, *([summary.path] if summary is not None else [])],
+            inputs={
+                "edf_path": str(edf_path),
+                "edf_size_bytes": identity[1],
+                "edf_mtime_ns": identity[2],
+            },
+            parameters={
+                "original_sample_rate_hz": original_sample_rate_hz,
+                "target_sample_rate_hz": self.target_sample_rate_hz,
+                "resample": None if npad is None else {
+                    "method": "fft",
+                    "npad": npad,
+                    "padded_length": None if npad == "auto" else kept_n_times + 2 * npad,
+                },
+                "trailing_zeros": {
+                    "trim": self.trailing_zeros_min_s is not None,
+                    "min_seconds": self.trailing_zeros_min_s,
+                    "edf_n_times": edf_n_times,
+                    "kept_n_times": kept_n_times,
+                    "trimmed_n_times": edf_n_times - kept_n_times,
+                    "trimmed_seconds": trimmed_s,
+                    # Tails concatenation cut off its parts, from the EDF's marks.
+                    "concatenated_parts": [
+                        {"part": part, "trimmed_seconds": seconds}
+                        for _onset, seconds, part in concat_part_trims(
+                            (annotation["onset"], annotation["duration"],
+                             annotation["description"])
+                            for annotation in raw.annotations
+                        )
+                    ],
+                },
+            },
         )
         del raw
         gc.collect()
         return result
 
     def _summarise_source(
-        self, raw: Any, edf_path: Path, output_path: Path, identity: tuple[str, int, int]
+        self,
+        raw: Any,
+        edf_path: Path,
+        output_path: Path,
+        identity: tuple[str, int, int],
+        edf_n_times: int,
     ) -> SourceSummary | None:
         """What the later steps need from the full-rate EDF `raw` (preloaded),
         computed with their own functions so the values are the same; None,
-        with a warning, if that fails -- they then read the EDF themselves."""
+        with a warning, if that fails -- they then read the EDF themselves.
+
+        `raw` may have had its all-zero tail trimmed: the summary then records
+        the whole EDF's length, `edf_n_times`, and the gaps and clipping of the
+        part kept, as the later steps see only that part of the EDF."""
         settings = self.source_summary
         assert settings is not None
         try:
@@ -280,7 +355,7 @@ class EdfDownsampler:
                 source_summary_path(output_path, edf_path),
                 identity,
                 sfreq=sfreq,
-                n_times=raw.n_times,
+                n_times=edf_n_times,
                 meas_date=raw.info["meas_date"],
                 annotations=(
                     (annotation["onset"], annotation["duration"], annotation["description"])
@@ -335,6 +410,7 @@ class EdfDownsampler:
             "n_channels",
             "n_samples",
             "duration_seconds",
+            "trailing_zeros_trimmed_s",
             "source_summary_path",
             "error",
         ]
@@ -397,6 +473,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="Do not record the EDF's clipping fractions and gaps for later steps; "
         "they then read the full EDF again themselves.",
     )
+    parser.add_argument(
+        "--keep-trailing-zeros",
+        action="store_true",
+        help="Downsample the whole EDF, including a run at its end where every "
+        "channel is 0 (cut off by default).",
+    )
     parser.add_argument("--first", action="store_true", help="Downsample only the first matching EDF.")
     parser.add_argument("--dry-run", action="store_true", help="Preview matching EDF files without writing.")
     parser.add_argument(
@@ -453,6 +535,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     if output_format != "fif":
         raise ValueError(f"Unsupported downsample output_format: {output_format!r}. Expected 'fif'.")
 
+    downsample_config = ("preprocessing", "downsample")
+    trim_zeros = not args.keep_trailing_zeros and coalesce(
+        nested_get(config, (*downsample_config, "trim_trailing_zeros")), True
+    )
     downsampler = EdfDownsampler(
         source_dir=source_dir,
         sink_dir=sink_dir,
@@ -462,7 +548,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         source_summary=(
             SourceSummarySettings.from_configs()
             if not args.no_source_summary
-            and coalesce(nested_get(config, ("preprocessing", "downsample", "source_summary")), True)
+            and coalesce(nested_get(config, (*downsample_config, "source_summary")), True)
+            else None
+        ),
+        trailing_zeros_min_s=(
+            float(
+                coalesce(
+                    nested_get(config, (*downsample_config, "trailing_zeros_min_s")),
+                    DEFAULT_TRAILING_ZEROS_MIN_S,
+                )
+            )
+            if trim_zeros
             else None
         ),
     )
