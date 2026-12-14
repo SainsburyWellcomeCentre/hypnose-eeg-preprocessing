@@ -48,9 +48,11 @@ git clone https://github.com/SainsburyWellcomeCentre/hypnose-somnotate.git
 git clone https://github.com/SainsburyWellcomeCentre/hypnose-eeg-preprocessing.git
 cd hypnose-eeg-preprocessing
 
-# Optional: build the environment on /ceph instead of in the repo's .venv.
-# Put it in ~/.bashrc so every shell, and every job submitted from one, sees it.
-echo 'export UV_PROJECT_ENVIRONMENT=/ceph/python_envs/$USER/hypnose-eeg-env' >> ~/.bashrc
+# Optional: keep the environment on /ceph instead of in your home. .venv
+# becomes a symlink to this repo's own folder there, so uv, submit.sh and the
+# jobs find it through the usual .venv path.
+mkdir -p /ceph/python_envs/$USER/hypnose-eeg-env
+ln -s /ceph/python_envs/$USER/hypnose-eeg-env .venv
 echo 'export UV_LINK_MODE=copy' >> ~/.bashrc   # cache and env on different filesystems
 source ~/.bashrc
 
@@ -59,8 +61,8 @@ source ~/.bashrc
 uv sync --frozen --no-group notebook
 
 # Point this checkout at /ceph
-uv run hypnose-eeg-locations swc-hpc
-uv run hypnose-eeg-locations --show      # both roots should say OK
+uv run --no-sync hypnose-eeg-locations swc-hpc
+uv run --no-sync hypnose-eeg-locations --show  # both roots should say OK
 ```
 
 uv downloads Python 3.12 itself, so no conda or system module is needed.
@@ -68,11 +70,20 @@ Somnotate's `pomegranate` dependency builds from source; if `uv sync` fails for
 want of a C/C++ compiler, load one (`module avail gcc`, then `module load …`)
 and rerun it.
 
-The environment lives at `$UV_PROJECT_ENVIRONMENT` when that is set, otherwise
-in `.venv` in the repo. `uv sync`, `uv run`, `submit.sh` and the job all follow
-the variable, so it must be set the same way when you sync and when you
-submit; `sbatch` passes it from your shell to the jobs. The task header in
-each `.out` log prints the environment the job used.
+The environment is the repo's `.venv`: a real folder, or the symlink to
+`/ceph`. Each repo needs its own folder under `python_envs`; never point two
+repos' `.venv` at the same one, because `uv sync` in one removes the other's
+packages. For the same reason, don't set `UV_PROJECT_ENVIRONMENT` in
+`~/.bashrc`: it applies to every uv project, and when it is set uv ignores
+`.venv`. The task header in each `.out` log prints the environment the job
+used.
+
+To use the commands without `uv run`, activate the environment in each new
+shell with `source .venv/bin/activate` (run `deactivate` when you're done).
+
+Use `uv run --no-sync` on the cluster. A plain `uv run` syncs the environment
+to the default groups first, so it installs the notebook group that
+`--no-group notebook` left out.
 
 After `git pull`, rerun `uv sync --frozen --no-group notebook` on the login
 node. Jobs never sync (`uv run --no-sync`): every array task shares the one
@@ -83,7 +94,7 @@ environment, and a sync racing another task would rewrite it under them.
 Preview the tasks a selection splits into. This touches nothing:
 
 ```bash
-uv run hypnose-eeg-pipeline --subject 66 67 --all-sessions --model my-model --list-tasks
+uv run --no-sync hypnose-eeg-pipeline --subject 66 67 --all-sessions --model my-model --list-tasks
 # sub-066 ses-001_date-20260717 ses-002_date-20260718
 # sub-067 ses-001_date-20260720
 ```
@@ -280,7 +291,7 @@ job's: from its first task starting to its last one finishing. If the report
 job could not run, merge by hand once the array has ended:
 
 ```bash
-uv run hypnose-eeg-pipeline <same pipeline arguments> \
+uv run --no-sync hypnose-eeg-pipeline <same pipeline arguments> \
     --merge-reports <derivatives>/slurm/reports/<job> \
     --task-file <derivatives>/slurm/tasks/<task list>.txt
 ```
@@ -291,7 +302,7 @@ report, as an interactive batch run does.
 | Symptom | Likely cause |
 |---|---|
 | `uv not found` | `module load uv` failed on that node; check `module avail uv` (§1) |
-| `No uv environment at …` | `uv sync` not run, or run with a different `UV_PROJECT_ENVIRONMENT` (§1) |
+| `No uv environment at …` | `uv sync` not run, the `.venv` symlink points at a missing folder, or `UV_PROJECT_ENVIRONMENT` is set in the shell (§1) |
 | `REPO_DIR does not look like the repo root` | Raw `sbatch` submitted from outside the repo |
 | `… no longer has ses-… in …` | A listed session directory was moved or renamed after submission; resubmit |
 | `The task list frozen at submission is gone` | The `<derivatives>/slurm/tasks/` file was deleted while the array was pending; resubmit |

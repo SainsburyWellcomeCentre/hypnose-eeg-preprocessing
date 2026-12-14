@@ -17,5 +17,5 @@ outputs/reports/
 # OS files
 .DS_Store
 
-# Virtual environment
-.venv/
+# Virtual environment (no trailing slash, so a symlink to /ceph is ignored too)
+.venv
