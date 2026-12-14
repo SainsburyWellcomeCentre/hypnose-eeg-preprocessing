@@ -19,8 +19,11 @@ import pandas as pd
 from hypnose_eeg.io.source_summary import source_summary_path
 from hypnose_eeg.preprocessing.concatenate_recordings import EdfSessionConcatenator
 from hypnose_eeg.preprocessing.downsample_recordings import EdfDownsampler, SourceSummarySettings
-from hypnose_eeg.qc.recording_integrity import check_pair_against
-from hypnose_eeg.qc.summary_qc import integrity_section_status
+from hypnose_eeg.qc.recording_integrity import (
+    check_pair_against,
+    integrity_status,
+    trimmed_percent,
+)
 from hypnose_eeg.utils.provenance import provenance_path
 from hypnose_eeg.utils.trailing_zeros import concat_part_trims, trimmed_seconds
 
@@ -31,6 +34,18 @@ SESSION = Path("sub-066") / "ses-001_date-20260101" / "ephys"
 # as in the April exports. Part 2: 60 s of signal, then 100 s of zeros.
 PART_1 = dict(start_s=0, signal_s=60, total_s=360, seed=1)
 PART_2 = dict(start_s=90, signal_s=60, total_s=160, seed=2)
+
+
+def _status(integrity, duration_tolerance_s):
+    """The integrity status with the configured limits: gaps 10% or 6 h,
+    trimmed zeros 10%."""
+    return integrity_status(
+        integrity,
+        duration_tolerance_s=duration_tolerance_s,
+        max_gap_percent=10.0,
+        max_longest_gap_s=21600.0,
+        max_trimmed_percent=10.0,
+    )
 
 
 def _quiet(function, *args, **kwargs):
@@ -148,12 +163,20 @@ class ConcatenateTrailingZerosTests(unittest.TestCase):
         self.assertEqual(integrity.edf_trailing_zeros_trimmed_s, 0.0)
         self.assertAlmostEqual(integrity.concat_parts_trailing_zeros_trimmed_s, 400.0)
         self.assertEqual(integrity.status, "review")
-        self.assertEqual(integrity_section_status(integrity, 0.5), "review")
+        self.assertEqual(_status(integrity, 0.5), "review")
         part_gaps = [gap for gap in gaps if gap.kind == "concat_part_zeros_trimmed"]
         self.assertEqual(len(part_gaps), 2)
         self.assertIn(self.parts[0].name, part_gaps[0].detail)
-        untrimmed = dataclasses.replace(integrity, concat_parts_trailing_zeros_trimmed_s=0.0)
-        self.assertEqual(integrity_section_status(untrimmed, 0.5), "pass")
+        untrimmed = dataclasses.replace(
+            integrity, concat_parts_trailing_zeros_trimmed_s=0.0,
+            edf_gap_percent=0.0, edf_longest_gap_s=0.0,
+        )
+        self.assertEqual(_status(untrimmed, 0.5), "pass")
+        # 10 s off the parts of a 150 s EDF is 10 of 160 s: 6.25%, so it passes.
+        self.assertAlmostEqual(integrity.edf_duration_s, 150.0)
+        slightly = dataclasses.replace(untrimmed, concat_parts_trailing_zeros_trimmed_s=10.0)
+        self.assertAlmostEqual(trimmed_percent(slightly), 6.25)
+        self.assertEqual(_status(slightly, 0.5), "pass")
 
     def test_qc_without_the_summary_gives_the_same_report(self) -> None:
         result, fif, with_summary = self.downsample_and_check()

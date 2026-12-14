@@ -30,7 +30,7 @@ from hypnose_eeg.io.output_paths import (
     save_csv,
 )
 from hypnose_eeg.io.repository_paths import resolve_data_roots
-from hypnose_eeg.qc.recording_integrity import IntegrityResult, check_pair
+from hypnose_eeg.qc.recording_integrity import check_pair
 from hypnose_eeg.utils.recording_selection import select_recordings
 from hypnose_eeg.qc.artifacts import (
     build_artifact_report,
@@ -508,6 +508,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gap-scan-chunk-seconds", type=float, default=None)
     parser.add_argument("--max-gap-percent", type=float, default=None)
     parser.add_argument("--max-longest-gap", type=float, default=None)
+    parser.add_argument("--max-trimmed-percent", type=float, default=None)
     parser.add_argument("--confidence-threshold", type=float, default=None)
     parser.add_argument("--max-low-confidence-percent", type=float, default=None)
     parser.add_argument("--max-undefined-percent", type=float, default=None)
@@ -559,21 +560,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def integrity_section_status(integrity: IntegrityResult, duration_tolerance_s: float) -> str:
-    """`review` when the FIF's duration does not match its EDF's (less any
-    trimmed all-zero tail), or when downsampling, or concatenation for any of
-    the EDF's parts, trimmed such a tail; else `pass`.
-
-    A duration mismatch is not a `fail`: the session's outputs are kept and the
-    mismatch is left in the summary for a person to judge."""
-    duration_mismatch = abs(integrity.edf_fif_difference_s) > duration_tolerance_s
-    trimmed = (
-        integrity.edf_trailing_zeros_trimmed_s
-        or integrity.concat_parts_trailing_zeros_trimmed_s
-    )
-    return "review" if duration_mismatch or trimmed else "pass"
-
-
 def run_qc(
     edf_path: Path,
     fif_path: Path,
@@ -602,13 +588,14 @@ def run_qc(
         chunk_duration_s=qc_thresholds.gap_scan_chunk_seconds,
         max_gap_percent=qc_thresholds.max_gap_percent,
         max_longest_gap_s=qc_thresholds.max_longest_gap_s,
+        max_trimmed_percent=qc_thresholds.max_trimmed_percent,
     )
     trimmed_s = integrity.edf_trailing_zeros_trimmed_s
     parts_trimmed_s = integrity.concat_parts_trailing_zeros_trimmed_s
     _section(
         sections,
         "recording_integrity",
-        integrity_section_status(integrity, qc_thresholds.duration_tolerance_s),
+        integrity.status,
         "edf_fif_duration_difference_s",
         integrity.edf_fif_difference_s,
         qc_thresholds.duration_tolerance_s,
@@ -1041,6 +1028,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             gap_scan_chunk_seconds=args.gap_scan_chunk_seconds,
             max_gap_percent=args.max_gap_percent,
             max_longest_gap_s=args.max_longest_gap,
+            max_trimmed_percent=args.max_trimmed_percent,
             confidence_threshold=args.confidence_threshold,
             max_low_confidence_percent=args.max_low_confidence_percent,
             max_undefined_percent=args.max_undefined_percent,

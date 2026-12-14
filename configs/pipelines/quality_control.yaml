@@ -12,8 +12,11 @@ quality_control:
     duration_tolerance_s: 1.0
     min_gap_s: 1.0
     gap_scan_chunk_seconds: 1800.0
-    max_gap_percent: 1.0
-    max_longest_gap_s: 600.0
+    max_gap_percent: 10.0
+    max_longest_gap_s: 21600.0  # 6 h
+    # All-zero tails trimmed by downsampling or concatenation, as a percent of
+    # the whole session (the EDF plus the parts' trimmed tails).
+    max_trimmed_percent: 10.0
 
   somnotate_scoring:
     confidence_threshold: 0.80

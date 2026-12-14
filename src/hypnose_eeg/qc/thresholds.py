@@ -22,6 +22,7 @@ class QCThresholds:
     gap_scan_chunk_seconds: float
     max_gap_percent: float
     max_longest_gap_s: float
+    max_trimmed_percent: float
     confidence_threshold: float
     max_low_confidence_percent: float
     max_undefined_percent: float
@@ -54,6 +55,7 @@ class QCThresholds:
 _PERCENT_FIELDS = frozenset(
     {
         "max_gap_percent",
+        "max_trimmed_percent",
         "max_low_confidence_percent",
         "max_undefined_percent",
         "max_wake_percent",
@@ -124,6 +126,7 @@ def load_qc_thresholds(path: str | Path = DEFAULT_QUALITY_CONTROL_CONFIG_PATH) -
         gap_scan_chunk_seconds=float(integrity["gap_scan_chunk_seconds"]),
         max_gap_percent=float(integrity["max_gap_percent"]),
         max_longest_gap_s=float(integrity["max_longest_gap_s"]),
+        max_trimmed_percent=float(integrity["max_trimmed_percent"]),
         confidence_threshold=float(scoring["confidence_threshold"]),
         max_low_confidence_percent=float(scoring["max_low_confidence_percent"]),
         max_undefined_percent=float(scoring["max_undefined_percent"]),

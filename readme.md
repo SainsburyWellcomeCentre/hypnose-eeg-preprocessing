@@ -833,12 +833,12 @@ borrowing a baseline"). The power-spectra and EMG
 sections use the frequency bands, state expectations, RMS ordering, and determining
 EEG channel defined in `configs/pipelines/spectra.yaml`; select another definition
 file with `--spectra-config`. Every review/pass threshold (duration tolerance, gap
-percentage and longest-gap limits, confidence and correlation cutoffs, artifact,
+percentage and longest-gap limits, trimmed-zeros percentage, confidence and correlation cutoffs, artifact,
 prescan-exclusion and undefined-epoch percentages) is defined in `configs/pipelines/quality_control.yaml`
 and shared across `summary_qc.py`, `recording_integrity.py`,
 `channel_correlations.py`, and `sleep_scoring.py`; select another definition file
 with `--qc-config`, or override any single value from the command line. A duration
-mismatch or invalid spectral result fails the recording. Review rows use start/end
+mismatch sends the recording to review; an invalid spectral result fails it. Review rows use start/end
 seconds from recording onset so results from one-second Somnotate epochs and the
 default four-second signal epochs can be combined safely. Run the command with
 `--help` for the complete list. Reports are only saved when their output options
@@ -936,17 +936,24 @@ from it and the EDF is not opened. When the FIF is marked
 - It reports the tail as a `trailing_zeros_trimmed` gap and in
   `edf_trailing_zeros_trimmed_s`.
 - It scans only the part of the EDF that was kept.
-- It sets the recording, and the QC summary's `recording_integrity` section, to
-  `review`.
 
 A FIF whose duration differs from its EDF's (less any trimmed tail) by more
 than `duration_tolerance_s` is also sent to review, not failed, so the
 session's outputs are kept and the difference shows in the QC summary.
 
-A concatenated EDF whose parts were cut short of their zero tails is also sent
-to review. Each part's trim is reported as a zero-length
-`concat_part_zeros_trimmed` gap where that part's data stops, and their total
-is reported in `concat_parts_trailing_zeros_trimmed_s`.
+A concatenated EDF whose parts were cut short of their zero tails reports each
+part's trim as a zero-length `concat_part_zeros_trimmed` gap where that part's
+data stops, and their total in `concat_parts_trailing_zeros_trimmed_s`.
+
+Trimmed zeros send the recording to review only when, together, they reach
+`max_trimmed_percent` (10%) of the session: the EDF plus the parts' trimmed
+tails. Smaller trims are still reported.
+
+Gaps send the recording to review when, merged, they cover at least
+`max_gap_percent` (10%) of the EDF or the longest is over `max_longest_gap_s`
+(6 h). Shorter gaps are still listed, as review ranges in the QC summary. The
+standalone check and the QC summary's `recording_integrity` section use the
+same rules (`integrity_status`), and neither ever fails a recording.
 
 To check one EDF against its FIF:
 

@@ -15,18 +15,21 @@ A FIF that downsampling cut an all-zero tail off is marked
 `TRAILING_ZEROS_TRIMMED <seconds>s` (`hypnose_eeg.utils.trailing_zeros`). The
 check then compares the FIF with the EDF less that tail
 (`edf_fif_difference_s`), reports the tail as a `trailing_zeros_trimmed` gap
-and in `edf_trailing_zeros_trimmed_s`, scans only the rest of the EDF, and
-sends the recording to review. A concatenated EDF's parts that concatenation
-cut short of their zero tails (`CONCAT_PART_TRAILING_ZEROS_TRIMMED`) are
-reported the same way: one zero-length `concat_part_zeros_trimmed` gap each
-where the part's data stops, their total in
-`concat_parts_trailing_zeros_trimmed_s`, and review.
+and in `edf_trailing_zeros_trimmed_s`, and scans only the rest of the EDF. A
+concatenated EDF's parts that concatenation cut short of their zero tails
+(`CONCAT_PART_TRAILING_ZEROS_TRIMMED`) are reported the same way: one zero-length `concat_part_zeros_trimmed` gap each
+where the part's data stops, and their total in
+`concat_parts_trailing_zeros_trimmed_s`. Trims send the recording to review once
+together they reach `max_trimmed_percent` of the session.
+
+`integrity_status` decides the status, here and in the QC summary's
+`recording_integrity` section alike.
 """
 
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -319,6 +322,47 @@ def trailing_zeros_gap(
     )
 
 
+def trimmed_percent(integrity: IntegrityResult) -> float:
+    """The all-zero tails trimmed by downsampling and by concatenation, as a
+    percent of the whole session: the EDF plus the parts' trimmed tails, which
+    the concatenated EDF no longer holds."""
+    trimmed_s = (
+        integrity.edf_trailing_zeros_trimmed_s
+        + integrity.concat_parts_trailing_zeros_trimmed_s
+    )
+    session_s = integrity.edf_duration_s + integrity.concat_parts_trailing_zeros_trimmed_s
+    return 100.0 * trimmed_s / session_s if session_s else 0.0
+
+
+def integrity_status(
+    integrity: IntegrityResult,
+    *,
+    duration_tolerance_s: float,
+    max_gap_percent: float,
+    max_longest_gap_s: float,
+    max_trimmed_percent: float,
+) -> str:
+    """`review` when any of these holds, else `pass`:
+
+    - the FIF's duration differs from the EDF's (less any trimmed all-zero
+      tail) by more than `duration_tolerance_s`;
+    - the all-zero tails trimmed by downsampling, or by concatenation for the
+      EDF's parts, add up to at least `max_trimmed_percent` of the session
+      (`trimmed_percent`);
+    - the EDF's merged gaps cover at least `max_gap_percent` of it, or the
+      longest one is over `max_longest_gap_s`.
+
+    Never `fail`: the session's outputs are kept and the findings are left in
+    the summary for a person to judge. `integrity.status` itself is ignored."""
+    duration_mismatch = abs(integrity.edf_fif_difference_s) > duration_tolerance_s
+    trimmed = trimmed_percent(integrity) >= max_trimmed_percent
+    gaps = (
+        integrity.edf_gap_percent >= max_gap_percent
+        or integrity.edf_longest_gap_s > max_longest_gap_s
+    )
+    return "review" if duration_mismatch or trimmed or gaps else "pass"
+
+
 def check_pair(
     edf_path: Path,
     fif_path: Path,
@@ -326,8 +370,9 @@ def check_pair(
     duration_tolerance_s: float,
     min_gap_s: float,
     chunk_duration_s: float,
-    max_gap_percent: float = 1.0,
-    max_longest_gap_s: float = 600.0,
+    max_gap_percent: float = 10.0,
+    max_longest_gap_s: float = 21600.0,
+    max_trimmed_percent: float = 10.0,
 ) -> tuple[IntegrityResult, list[Gap]]:
     mne = import_mne()
     summary = load_source_summary(fif_path, edf_path)
@@ -379,15 +424,11 @@ def check_pair(
     parts_trimmed_s = sum(seconds for _onset, seconds, _part in concat_part_trims(annotations))
 
     duration_difference_s = fif_duration_s - (edf_duration_s - trimmed_s)
-    duration_ok = abs(duration_difference_s) <= duration_tolerance_s
     merged_gaps = _merge_intervals((gap.start_s, gap.end_s) for gap in edf_gaps)
     gap_durations = [end_s - start_s for start_s, end_s in merged_gaps]
     gap_total_s = sum(gap_durations)
     gap_percent = 100.0 * gap_total_s / edf_duration_s if edf_duration_s else 0.0
     longest_gap_s = max(gap_durations, default=0.0)
-    gap_review = gap_percent >= max_gap_percent or longest_gap_s > max_longest_gap_s
-    trimmed_any = bool(trimmed_s or parts_trimmed_s)
-    status = "pass" if duration_ok and not gap_review and not trimmed_any else "review"
     result = IntegrityResult(
         recording=edf_path.stem,
         edf_path=str(edf_path),
@@ -401,9 +442,16 @@ def check_pair(
         edf_gap_total_s=gap_total_s,
         edf_gap_percent=gap_percent,
         edf_longest_gap_s=longest_gap_s,
-        status=status,
+        status="",
     )
-    return result, edf_gaps
+    status = integrity_status(
+        result,
+        duration_tolerance_s=duration_tolerance_s,
+        max_gap_percent=max_gap_percent,
+        max_longest_gap_s=max_longest_gap_s,
+        max_trimmed_percent=max_trimmed_percent,
+    )
+    return replace(result, status=status), edf_gaps
 
 
 def check_pair_against(
@@ -424,6 +472,7 @@ def check_pair_against(
         chunk_duration_s=thresholds.gap_scan_chunk_seconds,
         max_gap_percent=thresholds.max_gap_percent,
         max_longest_gap_s=thresholds.max_longest_gap_s,
+        max_trimmed_percent=thresholds.max_trimmed_percent,
     )
 
 
@@ -521,6 +570,14 @@ def build_parser() -> argparse.ArgumentParser:
         "seconds (default: from --qc-config).",
     )
     parser.add_argument(
+        "--max-trimmed-percent",
+        type=float,
+        default=None,
+        metavar="PERCENT",
+        help="Flag for review when trimmed all-zero tails reach this percent of "
+        "the session (default: from --qc-config).",
+    )
+    parser.add_argument(
         "--summary",
         nargs="?",
         const="recording_integrity.csv",
@@ -548,6 +605,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             gap_scan_chunk_seconds=args.chunk_duration,
             max_gap_percent=args.max_gap_percent,
             max_longest_gap_s=args.max_longest_gap,
+            max_trimmed_percent=args.max_trimmed_percent,
         )
     except (KeyError, TypeError, ValueError) as exc:
         parser.error(str(exc))

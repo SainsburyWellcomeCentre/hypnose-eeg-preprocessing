@@ -22,8 +22,7 @@ from hypnose_eeg.preprocessing.downsample_recordings import (
     SourceSummarySettings,
     fast_fft_npad,
 )
-from hypnose_eeg.qc.recording_integrity import check_pair_against
-from hypnose_eeg.qc.summary_qc import integrity_section_status
+from hypnose_eeg.qc.recording_integrity import check_pair_against, integrity_status
 from hypnose_eeg.utils.provenance import provenance_path
 from hypnose_eeg.utils.trailing_zeros import trimmed_seconds
 
@@ -31,6 +30,18 @@ SFREQ = 512.0
 TOTAL_S, KEPT_S = 120, 70
 TAIL_S = TOTAL_S - KEPT_S
 SESSION = Path("sub-066") / "ses-001_date-20260101" / "ephys"
+
+
+def _status(integrity, duration_tolerance_s):
+    """The integrity status with the configured limits: gaps 10% or 6 h,
+    trimmed zeros 10%."""
+    return integrity_status(
+        integrity,
+        duration_tolerance_s=duration_tolerance_s,
+        max_gap_percent=10.0,
+        max_longest_gap_s=21600.0,
+        max_trimmed_percent=10.0,
+    )
 
 
 def _quiet(function, *args, **kwargs):
@@ -139,7 +150,7 @@ class TrailingZeroTrimTests(unittest.TestCase):
         self.assertEqual(tail.kind, "trailing_zeros_trimmed")
         self.assertAlmostEqual(tail.start_s, KEPT_S)
         self.assertAlmostEqual(tail.end_s, TOTAL_S)
-        self.assertEqual(integrity_section_status(integrity, 0.5), "review")
+        self.assertEqual(_status(integrity, 0.5), "review")
 
     def test_integrity_without_the_summary_gives_the_same_report(self) -> None:
         result = self.downsample()
@@ -150,17 +161,47 @@ class TrailingZeroTrimTests(unittest.TestCase):
     def test_a_duration_mismatch_goes_to_review(self) -> None:
         integrity, _ = self.check(self.downsample())
         self.assertEqual(
-            integrity_section_status(
+            _status(
                 dataclasses.replace(integrity, edf_fif_difference_s=5.0), 0.5
             ),
             "review",
         )
         untrimmed_mismatch = dataclasses.replace(
-            integrity, edf_trailing_zeros_trimmed_s=0.0, edf_fif_difference_s=5.0
+            integrity, edf_trailing_zeros_trimmed_s=0.0, edf_fif_difference_s=5.0,
+            edf_gap_percent=0.0, edf_longest_gap_s=0.0,
         )
-        self.assertEqual(integrity_section_status(untrimmed_mismatch, 0.5), "review")
-        untrimmed = dataclasses.replace(integrity, edf_trailing_zeros_trimmed_s=0.0)
-        self.assertEqual(integrity_section_status(untrimmed, 0.5), "pass")
+        self.assertEqual(_status(untrimmed_mismatch, 0.5), "review")
+        # The trimmed tail is also one of the gaps; without it there are none.
+        untrimmed = dataclasses.replace(
+            integrity, edf_trailing_zeros_trimmed_s=0.0,
+            edf_gap_percent=0.0, edf_longest_gap_s=0.0,
+        )
+        self.assertEqual(_status(untrimmed, 0.5), "pass")
+
+    def test_a_tail_under_10_percent_of_the_session_passes(self) -> None:
+        integrity, _ = self.check(self.downsample())
+        no_gaps = dataclasses.replace(integrity, edf_gap_percent=0.0, edf_longest_gap_s=0.0)
+        # The EDF is 120 s long, so 12 s of trimmed tail is 10% of it.
+        self.assertEqual(
+            _status(dataclasses.replace(no_gaps, edf_trailing_zeros_trimmed_s=11.9), 0.5),
+            "pass",
+        )
+        self.assertEqual(
+            _status(dataclasses.replace(no_gaps, edf_trailing_zeros_trimmed_s=12.0), 0.5),
+            "review",
+        )
+
+    def test_gaps_go_to_review_from_10_percent_or_over_6_hours(self) -> None:
+        integrity, _ = self.check(self.downsample())
+        clean = dataclasses.replace(
+            integrity, edf_trailing_zeros_trimmed_s=0.0,
+            edf_gap_percent=9.9, edf_longest_gap_s=21600.0,
+        )
+        self.assertEqual(_status(clean, 0.5), "pass")
+        self.assertEqual(_status(dataclasses.replace(clean, edf_gap_percent=10.0), 0.5), "review")
+        self.assertEqual(
+            _status(dataclasses.replace(clean, edf_longest_gap_s=21600.1), 0.5), "review"
+        )
 
     def test_the_clipping_check_reads_only_the_kept_part_of_the_edf(self) -> None:
         result = self.downsample()
