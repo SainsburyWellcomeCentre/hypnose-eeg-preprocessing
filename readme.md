@@ -939,6 +939,10 @@ from it and the EDF is not opened. When the FIF is marked
 - It sets the recording, and the QC summary's `recording_integrity` section, to
   `review`.
 
+A FIF whose duration differs from its EDF's (less any trimmed tail) by more
+than `duration_tolerance_s` is also sent to review, not failed, so the
+session's outputs are kept and the difference shows in the QC summary.
+
 A concatenated EDF whose parts were cut short of their zero tails is also sent
 to review. Each part's trim is reported as a zero-length
 `concat_part_zeros_trimmed` gap where that part's data stops, and their total

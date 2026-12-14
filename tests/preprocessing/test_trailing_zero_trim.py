@@ -147,14 +147,18 @@ class TrailingZeroTrimTests(unittest.TestCase):
         source_summary_path(result.output_path, self.edf).unlink()
         self.assertEqual(self.check(result), with_summary)
 
-    def test_a_duration_mismatch_still_fails(self) -> None:
+    def test_a_duration_mismatch_goes_to_review(self) -> None:
         integrity, _ = self.check(self.downsample())
         self.assertEqual(
             integrity_section_status(
                 dataclasses.replace(integrity, edf_fif_difference_s=5.0), 0.5
             ),
-            "fail",
+            "review",
         )
+        untrimmed_mismatch = dataclasses.replace(
+            integrity, edf_trailing_zeros_trimmed_s=0.0, edf_fif_difference_s=5.0
+        )
+        self.assertEqual(integrity_section_status(untrimmed_mismatch, 0.5), "review")
         untrimmed = dataclasses.replace(integrity, edf_trailing_zeros_trimmed_s=0.0)
         self.assertEqual(integrity_section_status(untrimmed, 0.5), "pass")
 

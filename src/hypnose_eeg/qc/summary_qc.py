@@ -560,16 +560,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def integrity_section_status(integrity: IntegrityResult, duration_tolerance_s: float) -> str:
-    """`fail` when the FIF's duration does not match its EDF's (less any trimmed
-    all-zero tail); `review` when downsampling, or concatenation for any of the
-    EDF's parts, trimmed such a tail; else `pass`."""
-    if abs(integrity.edf_fif_difference_s) > duration_tolerance_s:
-        return "fail"
+    """`review` when the FIF's duration does not match its EDF's (less any
+    trimmed all-zero tail), or when downsampling, or concatenation for any of
+    the EDF's parts, trimmed such a tail; else `pass`.
+
+    A duration mismatch is not a `fail`: the session's outputs are kept and the
+    mismatch is left in the summary for a person to judge."""
+    duration_mismatch = abs(integrity.edf_fif_difference_s) > duration_tolerance_s
     trimmed = (
         integrity.edf_trailing_zeros_trimmed_s
         or integrity.concat_parts_trailing_zeros_trimmed_s
     )
-    return "review" if trimmed else "pass"
+    return "review" if duration_mismatch or trimmed else "pass"
 
 
 def run_qc(
